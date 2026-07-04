@@ -23,6 +23,27 @@ function json(body: unknown, status = 200): Response {
   })
 }
 
+// Confere se a `chave` de licença informada é dona da `lojaId` que a requisição
+// está tentando escrever — sem isso, qualquer chamador com a anon key podia
+// mandar o lojaId de outro lojista e reescrever o cardápio dele.
+async function verificarDono(supabase: ReturnType<typeof createClient>, chave: unknown, lojaId: unknown) {
+  if (!chave || typeof chave !== 'string') return { ok: false, erro: 'Chave de licença ausente', status: 401 }
+  if (!lojaId || typeof lojaId !== 'string') return { ok: false, erro: 'Loja não informada', status: 400 }
+
+  const chaveFmt = chave.toUpperCase().trim()
+  const { data: licenca, error: licErr } = await supabase
+    .from('licencas').select('id, ativa, bloqueada').eq('chave', chaveFmt).single()
+  if (licErr || !licenca || !licenca.ativa || licenca.bloqueada) {
+    return { ok: false, erro: 'Licença inválida ou bloqueada', status: 401 }
+  }
+
+  const { data: loja, error: lojaErr } = await supabase
+    .from('lojas').select('id').eq('id', lojaId).eq('licenca_id', licenca.id).maybeSingle()
+  if (lojaErr || !loja) return { ok: false, erro: 'Esta licença não tem permissão sobre essa loja', status: 403 }
+
+  return { ok: true as const }
+}
+
 interface Unidade {
   unidade_local_id: number
   tipo: string
@@ -48,15 +69,19 @@ Deno.serve(async (req: Request) => {
   if (req.method !== 'POST') return json({ error: 'Método não permitido' }, 405)
 
   try {
-    const { lojaId, produtos } = await req.json() as { lojaId: string; produtos: Produto[] }
+    const { lojaId, produtos, chave } = await req.json() as { lojaId: string; produtos: Produto[]; chave?: string }
     if (!lojaId) return json({ error: 'Loja não informada' }, 400)
     if (!Array.isArray(produtos)) return json({ error: 'Produtos inválidos' }, 400)
-    if (produtos.length === 0) return json({ ok: true, synced: 0 })
 
     const supabase = createClient(
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     )
+
+    const dono = await verificarDono(supabase, chave, lojaId)
+    if (!dono.ok) return json({ error: dono.erro }, dono.status)
+
+    if (produtos.length === 0) return json({ ok: true, synced: 0 })
 
     // ── PASSO 1: categorias ─────────────────────────────────────────────
     const catInput = new Map<number, Categoria>()

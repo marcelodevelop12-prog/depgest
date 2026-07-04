@@ -62,7 +62,7 @@ export function registerCardapioHandlers() {
     })
 
     const { data, error } = await supabaseAnon.functions.invoke('sync-cardapio', {
-      body: { lojaId, produtos: payload },
+      body: { lojaId, produtos: payload, chave: licenca.chave },
     })
     if (error) return { ok: false, erro: 'Falha na sincronização: ' + error.message }
     if ((data as any)?.error) return { ok: false, erro: 'Falha na sincronização: ' + (data as any).error }
@@ -102,7 +102,7 @@ export function registerCardapioHandlers() {
     // servidor), que cria o bucket se necessário e devolve a URL pública. Evita
     // o "Bucket not found" e o erro de RLS na versão instalada (que só tem anon).
     const { data, error } = await supabaseAnon.functions.invoke('upload-foto-produto', {
-      body: { fileBase64: fileBuffer.toString('base64'), ext, lojaId, produtoLocalId },
+      body: { fileBase64: fileBuffer.toString('base64'), ext, lojaId, produtoLocalId, chave: licenca.chave },
     })
     if (error) return { ok: false, erro: 'Falha no envio da foto: ' + error.message }
     const fotoUrl = (data as any)?.publicUrl

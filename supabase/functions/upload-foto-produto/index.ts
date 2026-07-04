@@ -24,12 +24,33 @@ function json(body: unknown, status = 200): Response {
   })
 }
 
+// Confere se a `chave` de licença informada é dona da `lojaId` que a requisição
+// está tentando escrever — sem isso, qualquer chamador com a anon key podia
+// mandar o lojaId de outro lojista e sobrescrever fotos de produto dele.
+async function verificarDono(supabase: ReturnType<typeof createClient>, chave: unknown, lojaId: unknown) {
+  if (!chave || typeof chave !== 'string') return { ok: false, erro: 'Chave de licença ausente', status: 401 }
+  if (!lojaId || typeof lojaId !== 'string') return { ok: false, erro: 'Loja não informada', status: 400 }
+
+  const chaveFmt = chave.toUpperCase().trim()
+  const { data: licenca, error: licErr } = await supabase
+    .from('licencas').select('id, ativa, bloqueada').eq('chave', chaveFmt).single()
+  if (licErr || !licenca || !licenca.ativa || licenca.bloqueada) {
+    return { ok: false, erro: 'Licença inválida ou bloqueada', status: 401 }
+  }
+
+  const { data: loja, error: lojaErr } = await supabase
+    .from('lojas').select('id').eq('id', lojaId).eq('licenca_id', licenca.id).maybeSingle()
+  if (lojaErr || !loja) return { ok: false, erro: 'Esta licença não tem permissão sobre essa loja', status: 403 }
+
+  return { ok: true as const }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return json({ error: 'Método não permitido' }, 405)
 
   try {
-    const { fileBase64, ext, lojaId, produtoLocalId } = await req.json()
+    const { fileBase64, ext, lojaId, produtoLocalId, chave } = await req.json()
     if (!fileBase64 || typeof fileBase64 !== 'string') {
       return json({ error: 'Arquivo ausente ou inválido' }, 400)
     }
@@ -39,6 +60,9 @@ Deno.serve(async (req: Request) => {
       Deno.env.get('SUPABASE_URL')!,
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
     )
+
+    const dono = await verificarDono(supabase, chave, lojaId)
+    if (!dono.ok) return json({ error: dono.erro }, dono.status)
 
     // Garante que o bucket existe (corrige "Bucket not found"). Ignora se já existir.
     const { error: bucketErr } = await supabase.storage.createBucket(BUCKET, {

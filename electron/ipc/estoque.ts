@@ -47,6 +47,10 @@ export function registerEstoqueHandlers() {
       ? saldoAnterior - data.quantidade
       : saldoAnterior + data.quantidade
 
+    if (data.tipo === 'saida' && saldoPosterior < 0) {
+      throw new Error(`Estoque insuficiente. Saldo atual: ${saldoAnterior}, quantidade solicitada: ${data.quantidade}`)
+    }
+
     const result = db.prepare(`
       INSERT INTO estoque_movimentacoes
         (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)

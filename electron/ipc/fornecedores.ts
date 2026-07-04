@@ -143,7 +143,31 @@ export function registerFornecedorHandlers() {
 
   ipcMain.handle('compras:cancel', (_, id: number) => {
     const db = getDb()
-    db.prepare("UPDATE compras SET status = 'cancelada' WHERE id = ?").run(id)
+    const tx = db.transaction(() => {
+      const compra = db.prepare('SELECT * FROM compras WHERE id = ?').get(id) as any
+      if (!compra) throw new Error('Compra não encontrada')
+      if (compra.status === 'cancelada') return
+
+      // Se a compra já tinha entrado no estoque, estorna a entrada antes de cancelar.
+      if (compra.status === 'recebida') {
+        const itens = db.prepare('SELECT * FROM itens_compra WHERE compra_id = ?').all(id) as any[]
+        for (const item of itens) {
+          if (!item.produto_id) continue
+          const saldoRow = db.prepare(`
+            SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
+            FROM estoque_movimentacoes WHERE produto_id = ?
+          `).get(item.produto_id) as any
+          const saldoAtual = saldoRow?.s ?? 0
+          db.prepare(`
+            INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
+            VALUES (?, ?, 'saida', ?, ?, ?, 'Estorno cancelamento de compra', 'compra_cancelamento', ?)
+          `).run(item.produto_id, item.produto_unidade_id || null, item.quantidade, saldoAtual, saldoAtual - item.quantidade, id)
+        }
+      }
+
+      db.prepare("UPDATE compras SET status = 'cancelada' WHERE id = ?").run(id)
+    })
+    tx()
     return true
   })
 

@@ -15,6 +15,107 @@ function gerarToken(): string {
   return crypto.randomBytes(8).toString('hex').toUpperCase()
 }
 
+// Preço de venda oficial do catálogo — nunca confiar no preço que vem do renderer,
+// que pode ser chamado direto via IPC (DevTools) ignorando a UI.
+function precoOficialUnidade(db: any, produtoId: number, produtoUnidadeId?: number | null): number {
+  if (produtoUnidadeId) {
+    const row = db.prepare(
+      'SELECT preco_venda FROM produto_unidades WHERE id = ? AND produto_id = ? AND ativo = 1'
+    ).get(produtoUnidadeId, produtoId) as any
+    if (row) return row.preco_venda
+  }
+  const row = db.prepare(`
+    SELECT preco_venda FROM produto_unidades
+    WHERE produto_id = ? AND ativo = 1
+    ORDER BY CASE WHEN tipo = 'unidade' THEN 0 ELSE 1 END, id
+    LIMIT 1
+  `).get(produtoId) as any
+  return row?.preco_venda ?? 0
+}
+
+// Recalcula preco_unitario/total de cada item a partir do preço oficial do catálogo —
+// nunca confia no preço enviado pelo renderer. Itens sem produto_id (avulsos) mantêm
+// o preço informado, pois não existe preço de catálogo para comparar.
+function resolverItensComPreco(db: any, itens: any[]): any[] {
+  return itens.map((item: any) => {
+    if (!item.produto_id) return item
+    const precoOficial = precoOficialUnidade(db, item.produto_id, item.produto_unidade_id)
+    const desconto = item.desconto || 0
+    return {
+      ...item,
+      preco_unitario: precoOficial,
+      total: precoOficial * item.quantidade - desconto,
+    }
+  })
+}
+
+// Insere a saída de estoque de um item, verificando saldo disponível antes.
+// Lança erro (aborta a transação) se o saldo ficaria negativo.
+function baixarEstoqueItem(db: any, item: any, pedidoId: number, motivo: string) {
+  if (!item.produto_id) return
+  const saldoRow = db.prepare(`
+    SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
+    FROM estoque_movimentacoes WHERE produto_id = ?
+  `).get(item.produto_id) as any
+  const saldoAtual = saldoRow?.s ?? 0
+  if (saldoAtual - item.quantidade < 0) {
+    throw new Error(`Estoque insuficiente para "${item.nome}". Saldo atual: ${saldoAtual}, quantidade pedida: ${item.quantidade}`)
+  }
+  db.prepare(`
+    INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
+    VALUES (?, ?, 'saida', ?, ?, ?, ?, 'pedido', ?)
+  `).run(item.produto_id, item.produto_unidade_id || null, item.quantidade,
+    saldoAtual, saldoAtual - item.quantidade, motivo, pedidoId)
+}
+
+// Reverte por completo o efeito financeiro de um pedido (estoque + fiado + caixa).
+// Idempotente: se o pedido já estiver cancelado, não faz nada (evita estorno em duplicidade).
+function estornarPedido(db: any, pedidoId: number, motivo: string) {
+  const pedido = db.prepare('SELECT * FROM pedidos WHERE id = ?').get(pedidoId) as any
+  if (!pedido) throw new Error('Pedido não encontrado')
+  if (pedido.status === 'cancelado') return
+
+  const itens = db.prepare('SELECT * FROM itens_pedido WHERE pedido_id = ?').all(pedidoId) as any[]
+  for (const item of itens) {
+    if (!item.produto_id) continue
+    const saldoRow = db.prepare(`
+      SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
+      FROM estoque_movimentacoes WHERE produto_id = ?
+    `).get(item.produto_id) as any
+    const saldoAtual = saldoRow?.s ?? 0
+    db.prepare(`
+      INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
+      VALUES (?, ?, 'entrada', ?, ?, ?, 'Estorno - pedido cancelado', 'pedido_cancelamento', ?)
+    `).run(item.produto_id, item.produto_unidade_id, item.quantidade, saldoAtual, saldoAtual + item.quantidade, pedidoId)
+  }
+
+  if (pedido.forma_pagamento === 'fiado' && pedido.cliente_id) {
+    const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(pedido.cliente_id) as any
+    const saldoAnt = cliente?.saldo_fiado || 0
+    const saldoPost = saldoAnt - pedido.total
+    db.prepare(`
+      INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, referencia_pedido_id)
+      VALUES (?, 'credito', ?, ?, ?, 'Estorno - pedido cancelado', ?)
+    `).run(pedido.cliente_id, pedido.total, saldoAnt, saldoPost, pedidoId)
+    db.prepare('UPDATE clientes SET saldo_fiado = ? WHERE id = ?').run(saldoPost, pedido.cliente_id)
+  }
+
+  const caixaEntrada = db.prepare(`
+    SELECT * FROM caixa_movimentacoes WHERE referencia_pedido_id = ? AND tipo = 'entrada' LIMIT 1
+  `).get(pedidoId) as any
+  if (caixaEntrada) {
+    const sessaoAberta = db.prepare("SELECT id FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get() as any
+    const sessaoId = sessaoAberta?.id || caixaEntrada.sessao_id
+    db.prepare(`
+      INSERT INTO caixa_movimentacoes (sessao_id, tipo, valor, descricao, forma_pagamento, referencia_pedido_id)
+      VALUES (?, 'saida', ?, ?, ?, ?)
+    `).run(sessaoId, caixaEntrada.valor, `Estorno cancelamento pedido #${pedido.numero}`, caixaEntrada.forma_pagamento, pedidoId)
+  }
+
+  db.prepare(`UPDATE pedidos SET status = 'cancelado', motivo_cancelamento = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(motivo || null, pedidoId)
+}
+
 async function syncPedidoSupabase(pedidoId: number) {
   const db = getDb()
   const licenca = db.prepare('SELECT * FROM licenca LIMIT 1').get() as any
@@ -101,6 +202,14 @@ export function registerPedidoHandlers() {
     const statusInicial = origem === 'balcao' ? 'entregue' : 'novo'
 
     const tx = db.transaction(() => {
+      // Preço vem do catálogo, nunca do renderer — quantidade/desconto seguem sendo
+      // decisão do operador no caixa.
+      const itensResolvidos = resolverItensComPreco(db, data.itens)
+      const subtotal = itensResolvidos.reduce((s: number, i: any) => s + i.total, 0)
+      const desconto = data.desconto || 0
+      const taxaEntrega = data.taxa_entrega || 0
+      const total = subtotal - desconto + taxaEntrega
+
       const result = db.prepare(`
         INSERT INTO pedidos (numero, cliente_id, cliente_nome, cliente_telefone, cliente_endereco,
           origem, status, forma_pagamento, forma_pagamento2, valor_pago, valor_pago2,
@@ -118,12 +227,12 @@ export function registerPedidoHandlers() {
         status: statusInicial,
         forma_pagamento: data.forma_pagamento,
         forma_pagamento2: data.forma_pagamento2 || null,
-        valor_pago: data.valor_pago || data.total,
+        valor_pago: data.valor_pago || total,
         valor_pago2: data.valor_pago2 || null,
-        subtotal: data.subtotal,
-        desconto: data.desconto || 0,
-        taxa_entrega: data.taxa_entrega || 0,
-        total: data.total,
+        subtotal,
+        desconto,
+        taxa_entrega: taxaEntrega,
+        total,
         troco: data.troco || 0,
         observacao: data.observacao || null,
         pedido_online_id: data.pedido_online_id || null,
@@ -131,34 +240,23 @@ export function registerPedidoHandlers() {
 
       const pedidoId = result.lastInsertRowid as number
 
-      // Insere itens e baixa estoque
-      for (const item of data.itens) {
+      // Insere itens e baixa estoque (checa saldo disponível item a item)
+      for (const item of itensResolvidos) {
         db.prepare(`
           INSERT INTO itens_pedido (pedido_id, produto_id, produto_unidade_id, nome, tipo, quantidade, preco_unitario, desconto, total)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(pedidoId, item.produto_id, item.produto_unidade_id || null, item.nome,
           item.tipo || 'unidade', item.quantidade, item.preco_unitario, item.desconto || 0, item.total)
 
-        if (item.produto_id) {
-          const saldoRow = db.prepare(`
-            SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
-            FROM estoque_movimentacoes WHERE produto_id = ?
-          `).get(item.produto_id) as any
-
-          db.prepare(`
-            INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
-            VALUES (?, ?, 'saida', ?, ?, ?, 'Venda PDV', 'pedido', ?)
-          `).run(item.produto_id, item.produto_unidade_id || null, item.quantidade,
-            saldoRow.s, saldoRow.s - item.quantidade, pedidoId)
-        }
+        baixarEstoqueItem(db, item, pedidoId, 'Venda PDV')
       }
 
       // Fiado
       if (data.forma_pagamento === 'fiado' && data.cliente_id) {
         const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(data.cliente_id) as any
         const saldoAnt = cliente?.saldo_fiado || 0
-        const saldoPost = saldoAnt + data.total
-        db.prepare(`INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, referencia_pedido_id) VALUES (?, 'debito', ?, ?, ?, 'Venda fiado', ?)`).run(data.cliente_id, data.total, saldoAnt, saldoPost, pedidoId)
+        const saldoPost = saldoAnt + total
+        db.prepare(`INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, referencia_pedido_id) VALUES (?, 'debito', ?, ?, ?, 'Venda fiado', ?)`).run(data.cliente_id, total, saldoAnt, saldoPost, pedidoId)
         db.prepare('UPDATE clientes SET saldo_fiado = ? WHERE id = ?').run(saldoPost, data.cliente_id)
       }
 
@@ -168,7 +266,7 @@ export function registerPedidoHandlers() {
         db.prepare(`
           INSERT INTO caixa_movimentacoes (sessao_id, tipo, valor, descricao, forma_pagamento, referencia_pedido_id)
           VALUES (?, 'entrada', ?, ?, ?, ?)
-        `).run(sessao.id, data.total, `Venda #${numero}`, data.forma_pagamento, pedidoId)
+        `).run(sessao.id, total, `Venda #${numero}`, data.forma_pagamento, pedidoId)
       }
 
       return pedidoId
@@ -183,9 +281,17 @@ export function registerPedidoHandlers() {
 
   ipcMain.handle('pedidos:update-status', async (_, id: number, status: string, extra: any = {}) => {
     const db = getDb()
-    const updates: any = { status, updated_at: "datetime('now')" }
 
-    if (extra.motoboy_id) {
+    const pedidoAtual = db.prepare('SELECT status FROM pedidos WHERE id = ?').get(id) as any
+    if (!pedidoAtual) throw new Error('Pedido não encontrado')
+    if (pedidoAtual.status === 'cancelado' && status !== 'cancelado') {
+      throw new Error('Pedido cancelado não pode mudar de status (estoque/fiado já foram estornados).')
+    }
+
+    if (status === 'cancelado') {
+      const tx = db.transaction(() => estornarPedido(db, id, extra.motivo_cancelamento || extra.motivo || null))
+      tx()
+    } else if (extra.motoboy_id) {
       db.prepare('UPDATE pedidos SET status = ?, motoboy_id = ?, updated_at = datetime(\'now\') WHERE id = ?')
         .run(status, extra.motoboy_id, id)
 
@@ -195,9 +301,6 @@ export function registerPedidoHandlers() {
     } else if (status === 'entregue') {
       db.prepare(`UPDATE pedidos SET status = 'entregue', updated_at = datetime('now') WHERE id = ?`).run(id)
       db.prepare(`UPDATE entregas SET status = 'entregue', entregue_as = datetime('now') WHERE pedido_id = ? AND status = 'em_andamento'`).run(id)
-    } else if (status === 'cancelado') {
-      db.prepare(`UPDATE pedidos SET status = 'cancelado', motivo_cancelamento = ?, updated_at = datetime('now') WHERE id = ?`)
-        .run(extra.motivo_cancelamento || extra.motivo || null, id)
     } else {
       db.prepare(`UPDATE pedidos SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, id)
     }
@@ -208,8 +311,8 @@ export function registerPedidoHandlers() {
 
   ipcMain.handle('pedidos:cancel', async (_, id: number, motivo: string) => {
     const db = getDb()
-    db.prepare(`UPDATE pedidos SET status = 'cancelado', motivo_cancelamento = ?, updated_at = datetime('now') WHERE id = ?`)
-      .run(motivo, id)
+    const tx = db.transaction(() => estornarPedido(db, id, motivo))
+    tx()
     syncPedidoSupabase(id).catch(() => {})
     return true
   })
@@ -289,19 +392,17 @@ export function registerPedidoHandlers() {
 
       console.log('[aceitar-online] localIdMap:', localIdMap)
 
-      const itens = onlineItens.map((i: any) => ({
+      const itensBrutos = onlineItens.map((i: any) => ({
         produto_id: localIdMap[i.produto_id] || i.produto_local_id || null,
         produto_unidade_id: null as number | null,
         nome: i.nome,
         tipo: i.tipo || 'unidade',
         quantidade: i.quantidade,
-        preco_unitario: i.preco_unitario ?? i.preco ?? 0,
-        total: i.total,
       }))
 
       const numero = gerarNumero()
       const token = online.token_rastreio
-      const total = online.total ?? 0
+      const taxaEntregaOnline = online.taxa_entrega ?? 0
       const formaPagamento = online.forma_pagamento || 'pix'
 
       console.log('[aceitar-online] iniciando transação SQLite, numero:', numero)
@@ -326,6 +427,12 @@ export function registerPedidoHandlers() {
           }
         }
 
+        // Preço vem do catálogo, nunca do payload do pedido online (que veio de um
+        // formulário público na internet e pode ter sido adulterado antes do checkout).
+        const itensResolvidos = resolverItensComPreco(db, itensBrutos)
+        const subtotal = itensResolvidos.reduce((s: number, i: any) => s + i.total, 0)
+        const total = subtotal + taxaEntregaOnline
+
         // ── INSERT pedido ─────────────────────────────────────────────────
         const result = db.prepare(`
           INSERT INTO pedidos (numero, cliente_id, cliente_nome, cliente_telefone, cliente_endereco,
@@ -339,8 +446,8 @@ export function registerPedidoHandlers() {
           online.cliente_telefone || null,
           online.cliente_endereco || null,
           formaPagamento,
-          online.subtotal ?? total,
-          online.taxa_entrega ?? 0,
+          subtotal,
+          taxaEntregaOnline,
           total,
           total,
           online.troco_para ? online.troco_para - total : 0,
@@ -352,8 +459,8 @@ export function registerPedidoHandlers() {
         const pedidoId = result.lastInsertRowid as number
         console.log('[aceitar-online] pedido inserido, id:', pedidoId)
 
-        // ── Itens + estoque ───────────────────────────────────────────────
-        for (const item of itens) {
+        // ── Itens + estoque (checa saldo disponível item a item) ───────────
+        for (const item of itensResolvidos) {
           db.prepare(`
             INSERT INTO itens_pedido (pedido_id, produto_id, produto_unidade_id, nome, tipo, quantidade, preco_unitario, desconto, total)
             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
@@ -362,22 +469,7 @@ export function registerPedidoHandlers() {
             item.nome, item.tipo, item.quantidade, item.preco_unitario, item.total,
           )
 
-          if (item.produto_id) {
-            const saldoRow = db.prepare(`
-              SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
-              FROM estoque_movimentacoes WHERE produto_id = ?
-            `).get(item.produto_id) as any
-            const s = saldoRow?.s ?? 0
-
-            db.prepare(`
-              INSERT INTO estoque_movimentacoes
-                (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
-              VALUES (?, ?, 'saida', ?, ?, ?, 'Venda Online', 'pedido', ?)
-            `).run(
-              item.produto_id, item.produto_unidade_id ?? null,
-              item.quantidade, s, s - item.quantidade, pedidoId,
-            )
-          }
+          baixarEstoqueItem(db, item, pedidoId, 'Venda Online')
         }
 
         // ── Caixa ─────────────────────────────────────────────────────────

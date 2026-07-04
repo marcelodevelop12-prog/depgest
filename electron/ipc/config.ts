@@ -4,7 +4,7 @@ import { getDb } from '../database'
 import path from 'path'
 import fs from 'fs'
 import { execSync } from 'child_process'
-import { supabaseAdmin as supabase, supabase as supabaseAnon } from '../lib/supabase'
+import { supabase as supabaseAnon } from '../lib/supabase'
 
 function getConfig(chave: string): string | null {
   const db = getDb()
@@ -96,48 +96,28 @@ export function registerConfigHandlers() {
     console.log('[config:save-loja] licenca.supabase_loja_id:', licenca?.supabase_loja_id ?? 'NULL')
     console.log('[config:save-loja] payload Supabase:', JSON.stringify(payload))
 
-    if (licenca?.supabase_loja_id) {
-      const { data: updated, error } = await supabase
-        .from('lojas')
-        .update(payload)
-        .eq('id', licenca.supabase_loja_id)
-        .select('tempo_entrega,tempo_retirada,formas_pagamento,taxa_entrega,cardapio_ativo')
-        .single()
+    // A escrita em `lojas` acontece na Edge Function `salvar-loja` (service_role no
+    // servidor). O licenca_id nunca é enviado pelo app — a function resolve a partir
+    // da `chave`, então não dá pra sobrescrever a loja de outro lojista.
+    const { data: resp, error: fnError } = await supabaseAnon.functions.invoke('salvar-loja', {
+      body: { chave: licenca?.chave, lojaId: licenca?.supabase_loja_id || undefined, payload },
+    })
 
-      if (error) {
-        console.error('[config:save-loja] UPDATE erro:', error.message, error.details)
-        return { ok: false, error: error.message, payload }
-      }
-      console.log('[config:save-loja] UPDATE ok:', JSON.stringify(updated))
-      return { ok: true, updated, payload }
-    } else {
-      console.log('[config:save-loja] → INSERT novo registro')
-      try {
-        const { data: lic, error: licErr } = await supabase
-          .from('licencas')
-          .select('id')
-          .eq('chave', licenca.chave)
-          .single()
-        if (licErr || !lic?.id) {
-          console.error('[config:save-loja] lookup licenca_id erro:', licErr?.message)
-          return { ok: false, error: licErr?.message || 'Licença não encontrada no Supabase', payload }
-        }
-        const insertPayload = { ...payload, licenca_id: lic.id }
-        const { data: inserted, error } = await supabase.from('lojas').insert(insertPayload).select('id').single()
-        if (error) {
-          console.error('[config:save-loja] INSERT erro:', error.message, error.details, error.hint)
-          return { ok: false, error: error.message, payload: insertPayload }
-        } else if (inserted?.id) {
-          db.prepare('UPDATE licenca SET supabase_loja_id = ?').run(inserted.id)
-          return { ok: true, payload: insertPayload }
-        }
-      } catch (e: any) {
-        console.error('[config:save-loja] INSERT exception:', e?.message)
-        return { ok: false, error: e?.message, payload }
-      }
+    if (fnError) {
+      console.error('[config:save-loja] erro na function:', fnError.message)
+      return { ok: false, error: fnError.message, payload }
+    }
+    if (!resp?.ok) {
+      console.error('[config:save-loja] function retornou erro:', resp?.erro)
+      return { ok: false, error: resp?.erro || 'Falha ao salvar loja', payload }
     }
 
-    return { ok: true, payload }
+    if (!licenca?.supabase_loja_id && resp.lojaId) {
+      db.prepare('UPDATE licenca SET supabase_loja_id = ?').run(resp.lojaId)
+    }
+
+    console.log('[config:save-loja] ok:', JSON.stringify(resp))
+    return { ok: true, updated: resp.updated, payload }
   })
 
   ipcMain.handle('config:upload-logo', async (_, filePath: string) => {
@@ -162,6 +142,7 @@ export function registerConfigHandlers() {
         fileBase64: fileBuffer.toString('base64'),
         ext,
         lojaId: licenca?.supabase_loja_id || null,
+        chave: licenca?.chave || null,
       },
     })
 

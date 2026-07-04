@@ -2,7 +2,7 @@ import { ipcMain } from 'electron'
 import crypto from 'crypto'
 import os from 'os'
 import { getDb } from '../database'
-import { supabaseAdmin as supabase, supabase as supabaseAnon } from '../lib/supabase'
+import { supabase as supabaseAnon } from '../lib/supabase'
 
 const CARENCIA_DIAS = 3
 
@@ -44,39 +44,20 @@ export function registerLicenseHandlers() {
     try {
       const machineId = getMachineId()
 
-      const { data, error } = await supabase
-        .from('licencas')
-        .select('*, lojas(*)')
-        .eq('chave', chaveFormatada)
-        .single()
+      // A leitura/escrita em `licencas` acontece na Edge Function (service_role no
+      // servidor) — a tabela fica 100% fechada por RLS para anon/authenticated.
+      const { data: resp, error: fnError } = await supabaseAnon.functions.invoke('verificar-licenca', {
+        body: { chave: chaveFormatada, machine_id: machineId },
+      })
 
-      if (error || !data) {
-        return { ok: false, erro: 'Chave não encontrada ou inválida' }
+      if (fnError) {
+        return { ok: false, erro: 'Erro ao conectar com servidor de licenças. Verifique sua internet.' }
+      }
+      if (!resp?.ok) {
+        return { ok: false, erro: resp?.erro || 'Chave não encontrada ou inválida' }
       }
 
-      if (!data.ativa) {
-        return { ok: false, erro: 'Esta licença está desativada' }
-      }
-
-      if (data.bloqueada) {
-        return { ok: false, erro: data.motivo_bloqueio || 'Licença bloqueada. Entre em contato com o suporte DepGest.' }
-      }
-
-      if (data.data_expiracao && new Date(data.data_expiracao) < new Date()) {
-        return { ok: false, erro: 'Licença expirada' }
-      }
-
-      if (data.machine_id && data.machine_id !== machineId) {
-        return { ok: false, erro: 'Esta chave já está ativada em outro computador' }
-      }
-
-      // Registra machine_id no Supabase
-      if (!data.machine_id) {
-        await supabase
-          .from('licencas')
-          .update({ machine_id: machineId, data_ativacao: new Date().toISOString() })
-          .eq('id', data.id)
-      }
+      const data = resp.licenca
 
       // Salva localmente
       const db = getDb()
