@@ -2,7 +2,7 @@ import { ipcMain, app } from 'electron'
 import { getDb, restoreDatabase } from '../database'
 import path from 'path'
 import fs from 'fs'
-import { execFileSync, execSync } from 'child_process'
+import { execFileSync } from 'child_process'
 import { supabase as supabaseAnon } from '../lib/supabase'
 
 function getConfig(chave: string): string | null {
@@ -159,23 +159,54 @@ export function registerConfigHandlers() {
   })
 
   ipcMain.handle('config:backup', async (_, destPath: string) => {
-    const dbCopy = destPath.replace(/\.zip$/i, '.db')
-
-    // Online backup do better-sqlite3: gera um .db consistente mesmo com WAL
-    // ativo (não basta copiar o arquivo, pois dados podem estar no -wal).
-    await getDb().backup(dbCopy)
-
-    // Se o destino for .zip, comprime via PowerShell (Windows)
-    if (destPath.toLowerCase().endsWith('.zip')) {
-      try {
-        execSync(`powershell -command "Compress-Archive -LiteralPath '${dbCopy}' -DestinationPath '${destPath}' -Force"`)
-        fs.unlinkSync(dbCopy)
-      } catch {
-        // Se o zip falhar, mantém a cópia .db ao lado
-      }
+    // O backup online do SQLite inclui as alterações ainda presentes no WAL.
+    if (!/\.zip$/i.test(destPath)) {
+      await getDb().backup(destPath)
+      return true
     }
 
-    return true
+    const destino = path.resolve(destPath)
+    const pastaTemporaria = fs.mkdtempSync(path.join(path.dirname(destino), '.depgest-backup-'))
+    const dbCopy = path.join(pastaTemporaria, path.basename(destino).replace(/\.zip$/i, '.db'))
+    const zipTemporario = path.join(pastaTemporaria, 'backup.zip')
+    let copiaPronta = false
+    let zipPublicado = false
+
+    try {
+      await getDb().backup(dbCopy)
+      copiaPronta = true
+
+      execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        "$ErrorActionPreference = 'Stop'; " +
+          'Compress-Archive -LiteralPath $env:DEPGEST_BACKUP_DB -DestinationPath $env:DEPGEST_BACKUP_ZIP; ' +
+          'Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+          '$zip = [System.IO.Compression.ZipFile]::OpenRead($env:DEPGEST_BACKUP_ZIP); ' +
+          'try { ' +
+          '  $db = Get-Item -LiteralPath $env:DEPGEST_BACKUP_DB; ' +
+          '  $entry = $zip.GetEntry($db.Name); ' +
+          "  if ($null -eq $entry -or $entry.Length -ne $db.Length) { throw 'Cópia SQLite incompleta no ZIP.' } " +
+          '} finally { $zip.Dispose() }',
+      ], { env: { ...process.env, DEPGEST_BACKUP_DB: dbCopy, DEPGEST_BACKUP_ZIP: zipTemporario } })
+
+      fs.renameSync(zipTemporario, destino)
+      zipPublicado = true
+      return true
+    } catch (error) {
+      if (!copiaPronta) throw error
+      console.error('Falha ao criar o backup ZIP:', error)
+      throw new Error(`Não foi possível criar o backup ZIP. A cópia SQLite foi preservada em ${dbCopy}\nDepois de recuperar a cópia .db, você pode apagar esta pasta temporária.`)
+    } finally {
+      try {
+        fs.rmSync(zipTemporario, { force: true })
+        if (!copiaPronta || zipPublicado) {
+          fs.rmSync(dbCopy, { force: true })
+          fs.rmdirSync(pastaTemporaria)
+        }
+      } catch (error) {
+        console.warn('Falha ao limpar os arquivos temporários do backup:', error)
+      }
+    }
   })
 
   ipcMain.handle('config:restore', async (_, srcPath: string) => {

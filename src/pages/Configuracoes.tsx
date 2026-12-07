@@ -93,9 +93,17 @@ export default function Configuracoes() {
       defaultPath: `depgest-backup-${new Date().toISOString().split('T')[0]}.zip`,
       filters: [{ name: 'Backup DepGest', extensions: ['zip'] }],
     })
-    if (!result.canceled && result.filePath) {
+    if (result.canceled || !result.filePath) return
+
+    try {
       const ok = await window.api.config.backup(result.filePath)
       if (ok) toast.success('Backup criado com sucesso!')
+      else toast.error('Não foi possível criar o backup.')
+    } catch (error) {
+      const mensagem = error instanceof Error
+        ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+        : 'Não foi possível criar o backup.'
+      toast.error(mensagem)
     }
   }
 
