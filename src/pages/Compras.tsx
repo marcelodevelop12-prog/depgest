@@ -82,14 +82,24 @@ export default function Compras() {
       return updated
     }))
   }
-  const totalCompra = itens.reduce((sum, it) => sum + it.quantidade * it.preco_unitario, 0)
+  const itensComTotal = itens.map(item => ({
+    ...item,
+    total: Math.round(item.quantidade * item.preco_unitario * 100) / 100,
+  }))
+  const totalCompra = itensComTotal.reduce((sum, item) => sum + Math.round(item.total * 100), 0) / 100
 
   async function save() {
     if (!form.fornecedor_id) { toast.error('Selecione um fornecedor'); return }
     if (itens.some(it => !it.produto_id || it.quantidade <= 0)) { toast.error('Itens inválidos'); return }
     setSaving(true)
     try {
-      const payload = { ...form, itens, total: totalCompra }
+      const payload = {
+        fornecedor_id: form.fornecedor_id,
+        data_compra: form.data,
+        numero_nf: form.nota_fiscal,
+        itens: itensComTotal,
+        total: totalCompra,
+      }
       if (!window.api) {
         const forn = fornecedores.find(f => f.id === form.fornecedor_id)
         const nova: Compra = { ...payload, id: Date.now(), fornecedor_nome: forn?.nome || '', status: 'pendente' }
@@ -280,7 +290,7 @@ export default function Compras() {
                       {['Produto', 'Quantidade', 'Preço Unit. (R$)', 'Subtotal', ''].map(h => <th key={h} className="p-2 text-left font-semibold" style={{ color: 'var(--text-secondary)' }}>{h}</th>)}
                     </tr></thead>
                     <tbody>
-                      {itens.map((it, i) => (
+                      {itensComTotal.map((it, i) => (
                         <tr key={i} style={{ borderTop: '1px solid var(--border)' }}>
                           <td className="p-1">
                             <select className="w-full px-2 py-1 rounded text-xs outline-none" style={{ background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text-primary)' }}
@@ -291,7 +301,7 @@ export default function Compras() {
                           </td>
                           <td className="p-1 w-24"><input type="number" min="1" className="w-full px-2 py-1 rounded text-xs outline-none" style={{ background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text-primary)' }} value={it.quantidade} onChange={e => updateItem(i, 'quantidade', Number(e.target.value))} /></td>
                           <td className="p-1 w-32"><input type="number" step="0.01" className="w-full px-2 py-1 rounded text-xs outline-none" style={{ background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text-primary)' }} value={it.preco_unitario} onChange={e => updateItem(i, 'preco_unitario', Number(e.target.value))} /></td>
-                          <td className="p-1 font-semibold" style={{ color: '#F5A623' }}>{formatCurrency(it.quantidade * it.preco_unitario)}</td>
+                          <td className="p-1 font-semibold" style={{ color: '#F5A623' }}>{formatCurrency(it.total)}</td>
                           <td className="p-1">{itens.length > 1 && <button onClick={() => removeItem(i)} style={{ color: '#EF4444' }}><X className="w-3 h-3" /></button>}</td>
                         </tr>
                       ))}

@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron'
 import { getDb } from '../database'
+import { dataLocal } from '../lib/datas'
 import { XMLParser } from 'fast-xml-parser'
 import fs from 'fs'
 
@@ -94,16 +95,33 @@ export function registerFornecedorHandlers() {
       const result = db.prepare(`
         INSERT INTO compras (fornecedor_id, numero_nf, data_compra, total, observacoes)
         VALUES (?, ?, ?, ?, ?)
-      `).run(fornecedorId, data.numero_nf || null, data.data_compra || new Date().toISOString().split('T')[0], data.total || 0, data.observacoes || null)
+      `).run(
+        fornecedorId,
+        data.numero_nf || data.nota_fiscal || null,
+        data.data_compra || data.data || dataLocal(),
+        data.total || 0,
+        data.observacoes || null,
+      )
 
       const compraId = result.lastInsertRowid as number
 
       for (const item of data.itens || []) {
+        let totalItem = item.total
+        if (totalItem == null) {
+          const { quantidade, preco_unitario } = item
+          if (!Number.isFinite(quantidade) || quantidade <= 0 ||
+              !Number.isFinite(preco_unitario) || preco_unitario <= 0) {
+            throw new Error('Informe uma quantidade e um preço unitário finitos e maiores que zero para calcular o total do item.')
+          }
+          totalItem = Math.round(quantidade * preco_unitario * 100) / 100
+          if (!Number.isFinite(totalItem)) throw new Error('O total calculado do item excede o limite numérico.')
+        }
+
         db.prepare(`
           INSERT INTO itens_compra (compra_id, produto_id, produto_unidade_id, descricao, quantidade, preco_unitario, total)
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).run(compraId, item.produto_id || null, item.produto_unidade_id || null,
-          item.descricao || null, item.quantidade, item.preco_unitario, item.total)
+          item.descricao || null, item.quantidade, item.preco_unitario, totalItem)
       }
 
       return compraId
