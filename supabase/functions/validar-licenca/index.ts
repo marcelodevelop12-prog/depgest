@@ -48,9 +48,12 @@ Deno.serve(async (req: Request) => {
       .from('licencas')
       .select('id, ativa, bloqueada, motivo_bloqueio, machine_id')
       .eq('chave', chaveFmt)
-      .single()
+      .maybeSingle()
 
-    if (error || !data) {
+    if (error) {
+      return json({ status: 'erro', motivo: 'Serviço de licenças temporariamente indisponível' }, 503)
+    }
+    if (!data) {
       return json({ status: 'bloqueada', motivo: 'Licença não encontrada' })
     }
 

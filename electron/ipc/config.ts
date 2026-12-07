@@ -1,9 +1,8 @@
 import { ipcMain, app } from 'electron'
-import Database from 'better-sqlite3'
-import { getDb } from '../database'
+import { getDb, restoreDatabase } from '../database'
 import path from 'path'
 import fs from 'fs'
-import { execSync } from 'child_process'
+import { execFileSync, execSync } from 'child_process'
 import { supabase as supabaseAnon } from '../lib/supabase'
 
 function getConfig(chave: string): string | null {
@@ -18,6 +17,7 @@ function setConfig(chave: string, valor: string) {
 }
 
 export function registerConfigHandlers() {
+  let restoring = false
   ipcMain.handle('config:get', () => {
     const db = getDb()
     const rows = db.prepare('SELECT chave, valor FROM configuracoes').all() as any[]
@@ -179,49 +179,43 @@ export function registerConfigHandlers() {
   })
 
   ipcMain.handle('config:restore', async (_, srcPath: string) => {
+    if (restoring) return { ok: false, error: 'Já existe uma restauração em andamento.' }
+    restoring = true
     const userDataPath = app.getPath('userData')
     const dbPath = path.join(userDataPath, 'depgest.db')
-
-    let dbToRestore = srcPath
-
-    // Se for .zip, extrai e localiza o .db dentro
-    if (srcPath.toLowerCase().endsWith('.zip')) {
-      const tmpDir = path.join(userDataPath, '_restore_tmp')
-      try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
-      fs.mkdirSync(tmpDir, { recursive: true })
-      try {
-        execSync(`powershell -command "Expand-Archive -LiteralPath '${srcPath}' -DestinationPath '${tmpDir}' -Force"`)
-      } catch (e: any) {
-        return { ok: false, error: 'Falha ao extrair o backup (.zip)' }
-      }
-      const dbFile = fs.readdirSync(tmpDir).find(f => f.toLowerCase().endsWith('.db'))
-      if (!dbFile) return { ok: false, error: 'Backup inválido: nenhum arquivo .db encontrado' }
-      dbToRestore = path.join(tmpDir, dbFile)
-    }
-
-    if (!fs.existsSync(dbToRestore)) {
-      return { ok: false, error: 'Arquivo de backup não encontrado' }
-    }
-
-    // Valida que é um SQLite do DepGest (tem a tabela licenca) ANTES de sobrescrever
+    let tmpDir: string | undefined
     try {
-      const test = new Database(dbToRestore, { readonly: true })
-      const ok = test.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='licenca'").get()
-      test.close()
-      if (!ok) return { ok: false, error: 'Backup inválido: não parece ser um backup do DepGest' }
-    } catch {
-      return { ok: false, error: 'Backup corrompido ou ilegível' }
-    }
+      if (!fs.existsSync(srcPath)) return { ok: false, error: 'Arquivo de backup não encontrado.' }
+      tmpDir = fs.mkdtempSync(path.join(userDataPath, '_restore-'))
+      let dbToRestore = srcPath
+      if (srcPath.toLowerCase().endsWith('.zip')) {
+        const src = srcPath.replace(/'/g, "''")
+        const dest = tmpDir.replace(/'/g, "''")
+        try {
+          execFileSync('powershell.exe', [
+            '-NoProfile', '-NonInteractive', '-Command',
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; " +
+              `[System.IO.Compression.ZipFile]::ExtractToDirectory('${src}', '${dest}')`,
+          ])
+        } catch {
+          return { ok: false, error: 'Falha ao extrair o backup (.zip).' }
+        }
+        const dbFile = fs.readdirSync(tmpDir).find(file => file.toLowerCase().endsWith('.db'))
+        if (!dbFile) return { ok: false, error: 'Nenhum arquivo .db foi encontrado no backup.' }
+        dbToRestore = path.join(tmpDir, dbFile)
+      }
 
-    // Salva o banco atual como segurança antes de substituir
-    try { fs.copyFileSync(dbPath, dbPath + '.pre-restore') } catch {}
-
-    // Fecha a conexão atual e substitui o arquivo
-    try { getDb().close() } catch {}
-    fs.copyFileSync(dbToRestore, dbPath)
-    // Remove WAL/SHM antigos para não sobrepor dados do banco restaurado
-    for (const ext of ['-wal', '-shm']) {
-      try { fs.unlinkSync(dbPath + ext) } catch {}
+      await restoreDatabase(dbPath, dbToRestore, path.join(tmpDir, 'restored.sqlite'))
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      return { ok: false, error: `Restauração interrompida. ${reason}` }
+    } finally {
+      restoring = false
+      if (tmpDir) {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch (error) {
+          console.warn('Falha ao limpar os arquivos temporários da restauração', error)
+        }
+      }
     }
 
     // Reinicia o app para carregar o banco restaurado

@@ -1,3 +1,5 @@
+import type { ParteRacha } from '../../electron/lib/racha'
+
 export interface ElectronAPI {
   window: {
     minimize: () => void
@@ -64,7 +66,7 @@ export interface ElectronAPI {
     delete: (id: number) => Promise<boolean>
     getFiado: (clienteId: number) => Promise<any>
     lancarFiado: (data: any) => Promise<any>
-    pagarFiado: (data: any) => Promise<any>
+    pagarFiado: (data: { cliente_id: number; valor: number; pagamento_id: string }) => Promise<{ saldo: number }>
     extrato: (clienteId: number, periodo?: any) => Promise<any[]>
     fecharCiclo: (data: any) => Promise<any>
     listCiclos: (clienteId: number) => Promise<any[]>
@@ -73,7 +75,12 @@ export interface ElectronAPI {
   pedidos: {
     list: (filters?: any) => Promise<any[]>
     get: (id: number) => Promise<any>
-    create: (data: any) => Promise<{ id: number; numero: string; token: string }>
+    create: (data: any) => Promise<{
+      id: number; numero: string; token: string; subtotal: number; desconto: number; total: number; troco: number
+      itens: { nome: string; tipo: string; quantidade: number; preco_unitario: number; desconto: number; total: number }[]
+      forma_pagamento: string; forma_pagamento2: string | null; valor_pago: number; valor_pago2: number | null
+      pagamentos: (ParteRacha & { id: number })[]
+    }>
     updateStatus: (id: number, status: string, extra?: any) => Promise<boolean>
     cancel: (id: number, motivo: string) => Promise<boolean>
     getOnline: () => Promise<any[]>
@@ -130,7 +137,10 @@ export interface ElectronAPI {
   cardapio: {
     sync: () => Promise<any>
     getProdutos: () => Promise<any[]>
-    updateProdutos: (produtoIds: number[]) => Promise<any>
+    updateProdutos: (produtoIds: number[]) => Promise<{
+      ok: boolean; erro?: string; synced?: number; fotos?: Record<number, string>
+      falhas_fotos?: { nome: string; erro: string }[]
+    }>
     getFotos: () => Promise<Record<number, string>>
     uploadFoto: (produtoLocalId: string, filePath: string) => Promise<{ ok: boolean; foto_url?: string; foto_path?: string; erro?: string }>
     initRealtime: () => void

@@ -1,26 +1,121 @@
 import Database from 'better-sqlite3'
-import path from 'path'
+import { randomUUID } from 'crypto'
+import fs from 'fs'
+import { dataLocal, interpretarData } from './lib/datas'
 
 let db: Database.Database
+const SCHEMA_VERSION = 3
 
-export function initDatabase(dbPath: string): Database.Database {
-  db = new Database(dbPath)
-  db.pragma('journal_mode = WAL')
-  db.pragma('foreign_keys = ON')
-  db.pragma('synchronous = NORMAL')
-  createSchema()
-  runMigrations()
+function openDatabase(dbPath: string): Database.Database {
+  const connection = new Database(dbPath)
+  try {
+    connection.pragma('journal_mode = WAL')
+    connection.pragma('foreign_keys = ON')
+    connection.pragma('synchronous = NORMAL')
+    connection.function('somente_digitos', { deterministic: true },
+      valor => typeof valor === 'string' ? valor.replace(/\D/g, '') : '')
+    connection.function('data_local', { deterministic: true }, valor => {
+      if (typeof valor !== 'string') return null
+      const data = interpretarData(valor)
+      return Number.isNaN(data.getTime()) ? null : dataLocal(data)
+    })
+    return connection
+  } catch (error) {
+    connection.close()
+    throw error
+  }
+}
+
+async function saveSnapshot(source: Database.Database, destination: string) {
+  const staged = `${destination}.${randomUUID()}.tmp`
+  try {
+    await source.backup(staged)
+    const snapshot = new Database(staged, { readonly: true, fileMustExist: true })
+    try {
+      if (snapshot.pragma('integrity_check', { simple: true }) !== 'ok') {
+        throw new Error('O backup do banco falhou na verificação de integridade.')
+      }
+    } finally {
+      snapshot.close()
+    }
+    fs.renameSync(staged, destination)
+  } finally {
+    if (fs.existsSync(staged)) fs.rmSync(staged, { force: true })
+  }
+}
+
+export async function initDatabase(dbPath: string): Promise<Database.Database> {
+  db = openDatabase(dbPath)
+  try {
+    if (Number(db.pragma('user_version', { simple: true })) < SCHEMA_VERSION) {
+      const existing = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*'").get()
+      if (existing) await saveSnapshot(db, `${dbPath}.pre-migration.db`)
+
+      db.transaction(() => {
+        if (Number(db.pragma('user_version', { simple: true })) >= SCHEMA_VERSION) return
+        createSchema()
+        runMigrations()
+        db.pragma(`user_version = ${SCHEMA_VERSION}`)
+      }).immediate()
+    }
+  } catch (error) {
+    db.close()
+    throw error
+  }
   return db
+}
+
+export async function restoreDatabase(dbPath: string, sourcePath: string, stagedPath: string) {
+  const source = new Database(sourcePath, { readonly: true, fileMustExist: true })
+  try {
+    const tables = source.prepare(
+      "SELECT COUNT(*) AS total FROM sqlite_master WHERE type = 'table' AND name IN ('licenca', 'configuracoes', 'produtos', 'pedidos')"
+    ).get() as { total: number }
+    if (tables.total !== 4) throw new Error('O arquivo selecionado não é um backup do DepGest.')
+    await saveSnapshot(source, stagedPath)
+  } finally {
+    source.close()
+  }
+
+  const connection = getDb()
+  await saveSnapshot(connection, `${dbPath}.pre-restore`)
+  connection.close()
+  try {
+    if (fs.existsSync(`${dbPath}-wal`) || fs.existsSync(`${dbPath}-shm`)) {
+      throw new Error('O banco continua em uso. Feche as outras instâncias do DepGest e tente novamente.')
+    }
+    fs.renameSync(stagedPath, dbPath)
+  } catch (error) {
+    db = openDatabase(dbPath)
+    throw error
+  }
 }
 
 // Migrações leves para bancos já existentes (ALTER TABLE só roda se a coluna não existir)
 function runMigrations() {
+  const pedidos = db.prepare('PRAGMA table_info(pedidos)').all() as { name: string }[]
+  if (!pedidos.some(coluna => coluna.name === 'operacao_racha')) {
+    db.exec('ALTER TABLE pedidos ADD COLUMN operacao_racha TEXT')
+    db.exec('ALTER TABLE pedidos ADD COLUMN dados_racha_hash TEXT')
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_pedidos_operacao_racha ON pedidos(operacao_racha)')
+
+  const caixa = db.prepare('PRAGMA table_info(caixa_movimentacoes)').all() as { name: string }[]
+  if (!caixa.some(coluna => coluna.name === 'pagamento_pedido_id')) {
+    db.exec('ALTER TABLE caixa_movimentacoes ADD COLUMN pagamento_pedido_id INTEGER REFERENCES pedido_pagamentos(id)')
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_caixa_pagamento_tipo ON caixa_movimentacoes(pagamento_pedido_id, tipo)')
+
   const cols = db.prepare(`PRAGMA table_info(fiado_movimentacoes)`).all() as any[]
   if (!cols.some(c => c.name === 'ciclo_id')) {
     db.exec(`ALTER TABLE fiado_movimentacoes ADD COLUMN ciclo_id INTEGER REFERENCES fiado_ciclos(id)`)
   }
+  if (!cols.some(c => c.name === 'pagamento_id')) {
+    db.exec('ALTER TABLE fiado_movimentacoes ADD COLUMN pagamento_id TEXT')
+  }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_fiado_ciclo ON fiado_movimentacoes(ciclo_id)`)
   db.exec(`CREATE INDEX IF NOT EXISTS idx_fiado_ciclos_cliente ON fiado_ciclos(cliente_id)`)
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_fiado_pagamento ON fiado_movimentacoes(pagamento_id)')
 
   // Protetor de licença: coluna da última validação online.
   const licCols = db.prepare(`PRAGMA table_info(licenca)`).all() as any[]
@@ -240,6 +335,17 @@ function createSchema() {
       created_at TEXT DEFAULT (datetime('now')),
       updated_at TEXT DEFAULT (datetime('now'))
     );
+
+    CREATE TABLE IF NOT EXISTS pedido_pagamentos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      pedido_id INTEGER NOT NULL REFERENCES pedidos(id),
+      meio TEXT NOT NULL CHECK(meio IN ('dinheiro','pix','debito','credito')),
+      valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0),
+      recebido_centavos INTEGER NOT NULL CHECK(recebido_centavos >= valor_centavos),
+      CHECK(meio = 'dinheiro' OR recebido_centavos = valor_centavos)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pedido_pagamentos_pedido ON pedido_pagamentos(pedido_id);
 
     CREATE TABLE IF NOT EXISTS itens_pedido (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1,17 +1,16 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import { Download, TrendingUp, Package, Users, Truck } from 'lucide-react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from 'recharts'
 import toast from 'react-hot-toast'
-import { formatCurrency, formatDate } from '../lib/utils'
+import { dataLocal, formatCurrency, formatDate } from '../lib/utils'
 
 type Aba = 'vendas' | 'estoque' | 'clientes' | 'entregas'
 
-const hojeStr = new Date().toISOString().split('T')[0]
-const inicioMes = hojeStr.slice(0, 8) + '01'
-
 function ultimosDias(n: number) {
-  const inicio = new Date(Date.now() - (n - 1) * 86400000).toISOString().split('T')[0]
-  return { inicio, fim: hojeStr }
+  const hoje = new Date()
+  const inicio = new Date(hoje)
+  inicio.setDate(hoje.getDate() - (n - 1))
+  return { inicio: dataLocal(inicio), fim: dataLocal(hoje) }
 }
 function isUltimosDias(periodo: { inicio: string; fim: string }, n: number) {
   const alvo = ultimosDias(n)
@@ -22,31 +21,34 @@ const COLORS = ['#F5A623', '#22C55E', '#3B82F6', '#A855F7', '#EF4444', '#F59E0B'
 
 export default function Relatorios() {
   const [aba, setAba] = useState<Aba>('vendas')
-  const [periodo, setPeriodo] = useState({ inicio: inicioMes, fim: hojeStr })
+  const [periodo, setPeriodo] = useState(() => {
+    const hoje = dataLocal()
+    return { inicio: hoje.slice(0, 8) + '01', fim: hoje }
+  })
   const [dados, setDados] = useState<any>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
 
-  useEffect(() => {
-    loadDados()
-  }, [aba, periodo])
-
-  async function loadDados() {
+  useLayoutEffect(() => {
+    let atual = true
     setLoading(true)
-    try {
-      if (!window.api) { setDados(mockDados[aba]); setLoading(false); return }
-      const filters = { inicio: periodo.inicio, fim: periodo.fim }
-      let result
-      if (aba === 'vendas') result = await window.api.relatorios.vendas(filters)
-      else if (aba === 'estoque') result = await window.api.relatorios.estoque(filters)
-      else if (aba === 'clientes') result = await window.api.relatorios.clientes(filters)
-      else result = await window.api.relatorios.entregas(filters)
-      setDados(result)
-    } catch {
-      setDados(mockDados[aba])
-    } finally {
-      setLoading(false)
+    const relatorios = window.api?.relatorios
+
+    async function carregar() {
+      try {
+        const resultado = relatorios ? await relatorios[aba](periodo) : mockDados[aba]
+        if (atual) setDados(resultado)
+      } catch {
+        if (!atual) return
+        setDados(null)
+        toast.error('Não foi possível carregar o relatório.')
+      } finally {
+        if (atual) setLoading(false)
+      }
     }
-  }
+
+    void carregar()
+    return () => { atual = false }
+  }, [aba, periodo])
 
   async function exportarPdf() {
     if (!window.api) { toast.success('Exportar PDF (mock)'); return }
@@ -77,13 +79,13 @@ export default function Relatorios() {
             <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>Análises e exportações</p>
           </div>
           <div className="flex gap-2">
-            <button onClick={exportarExcel}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10"
+            <button onClick={exportarExcel} disabled={loading || !dados}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-white/10 disabled:opacity-50"
               style={{ border: '1px solid var(--border)', color: 'var(--text-secondary)' }}>
               <Download size={14} /> Excel
             </button>
-            <button onClick={exportarPdf}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium"
+            <button onClick={exportarPdf} disabled={loading || !dados}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium disabled:opacity-50"
               style={{ background: '#F5A623', color: '#000' }}>
               <Download size={14} /> PDF
             </button>

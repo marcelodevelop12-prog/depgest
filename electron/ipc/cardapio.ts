@@ -4,6 +4,25 @@ import { supabaseAdmin as supabase, supabase as supabaseAnon } from '../lib/supa
 import fs from 'fs'
 import path from 'path'
 
+async function enviarFoto(lojaId: string, chave: string, produtoLocalId: number, filePath: string): Promise<string> {
+  if (!fs.existsSync(filePath)) throw new Error('Arquivo da foto não encontrado.')
+  const fileBuffer = fs.readFileSync(filePath)
+  const ext = path.extname(filePath).slice(1).toLowerCase() || 'jpg'
+  const { data, error } = await supabaseAnon.functions.invoke('upload-foto-produto', {
+    body: { fileBase64: fileBuffer.toString('base64'), ext, lojaId, produtoLocalId, chave },
+  })
+  if (error || !data?.publicUrl) {
+    throw new Error(data?.error || error?.message || 'Resposta inválida do serviço de fotos.')
+  }
+
+  const foto = await supabaseAnon.from('cardapio_produtos').select('foto_url')
+    .eq('loja_id', lojaId).eq('produto_local_id', produtoLocalId).maybeSingle()
+  if (foto.error || foto.data?.foto_url !== data.publicUrl) {
+    throw new Error(foto.error?.message || 'O arquivo foi enviado, mas a foto não foi vinculada ao produto online.')
+  }
+  return data.publicUrl
+}
+
 export function registerCardapioHandlers() {
   ipcMain.handle('cardapio:get-produtos', () => {
     const db = getDb()
@@ -67,7 +86,39 @@ export function registerCardapioHandlers() {
     if (error) return { ok: false, erro: 'Falha na sincronização: ' + error.message }
     if ((data as any)?.error) return { ok: false, erro: 'Falha na sincronização: ' + (data as any).error }
 
-    return { ok: true, synced: (data as any)?.synced ?? produtos.length }
+    const comFoto = produtos.filter(p => p.foto_path)
+    const fotos: Record<number, string> = {}
+    const falhas_fotos: { nome: string; erro: string }[] = []
+    // A sincronização cria o produto antes de enviar a foto e conserva as imagens já publicadas.
+    for (let inicio = 0; inicio < comFoto.length; inicio += 100) {
+      const lote = comFoto.slice(inicio, inicio + 100)
+      const online = await supabaseAnon.from('cardapio_produtos').select('produto_local_id,foto_url')
+        .eq('loja_id', lojaId).in('produto_local_id', lote.map(p => p.id))
+      if (online.error) {
+        for (const produto of lote) falhas_fotos.push({ nome: produto.nome, erro: 'Não foi possível consultar as fotos online.' })
+        continue
+      }
+
+      const porId = new Map(online.data.map(row => [Number(row.produto_local_id), row.foto_url]))
+      for (const produto of lote) {
+        const fotoPublicada = porId.get(produto.id)
+        if (fotoPublicada) {
+          fotos[produto.id] = fotoPublicada
+          continue
+        }
+        if (!porId.has(produto.id)) {
+          falhas_fotos.push({ nome: produto.nome, erro: 'Produto ainda não está no cardápio online.' })
+          continue
+        }
+        try {
+          fotos[produto.id] = await enviarFoto(lojaId, licenca.chave, produto.id, produto.foto_path)
+        } catch (error) {
+          falhas_fotos.push({ nome: produto.nome, erro: error instanceof Error ? error.message : String(error) })
+        }
+      }
+    }
+
+    return { ok: true, synced: data?.synced ?? produtos.length, fotos, falhas_fotos }
   })
 
   ipcMain.handle('cardapio:get-fotos', async () => {
@@ -91,28 +142,23 @@ export function registerCardapioHandlers() {
     if (!licenca?.supabase_loja_id) return { ok: false, erro: 'Loja não configurada na nuvem' }
 
     const lojaId = licenca.supabase_loja_id
-    const produtoLocalId = parseInt(produtoLocalIdStr)
-
-    // Lê o arquivo de imagem
+    const produtoLocalId = Number(produtoLocalIdStr)
+    if (!Number.isSafeInteger(produtoLocalId) ||
+        !db.prepare('SELECT 1 FROM produtos WHERE id = ?').get(produtoLocalId)) {
+      return { ok: false, erro: 'Produto não encontrado.' }
+    }
     if (!fs.existsSync(filePath)) return { ok: false, erro: 'Arquivo não encontrado' }
-    const fileBuffer = fs.readFileSync(filePath)
-    const ext = path.extname(filePath).toLowerCase().replace('.', '') || 'jpg'
-
-    // O upload é feito pela Edge Function `upload-foto-produto` (service_role no
-    // servidor), que cria o bucket se necessário e devolve a URL pública. Evita
-    // o "Bucket not found" e o erro de RLS na versão instalada (que só tem anon).
-    const { data, error } = await supabaseAnon.functions.invoke('upload-foto-produto', {
-      body: { fileBase64: fileBuffer.toString('base64'), ext, lojaId, produtoLocalId, chave: licenca.chave },
-    })
-    if (error) return { ok: false, erro: 'Falha no envio da foto: ' + error.message }
-    const fotoUrl = (data as any)?.publicUrl
-    if (!fotoUrl) return { ok: false, erro: 'Falha no envio da foto: ' + ((data as any)?.error || 'resposta inválida do servidor') }
-
-    // Salva foto_path local no SQLite (cache local do caminho original)
-    db.prepare('UPDATE produtos SET foto_path = ?, updated_at = datetime(\'now\') WHERE id = ?')
-      .run(filePath, produtoLocalId)
-
-    return { ok: true, foto_url: fotoUrl, foto_path: filePath }
+    const online = await supabaseAnon.from('cardapio_produtos').select('id')
+      .eq('loja_id', lojaId).eq('produto_local_id', produtoLocalId).maybeSingle()
+    if (online.error) return { ok: false, erro: 'Não foi possível consultar o produto no cardápio online.' }
+    try {
+      const fotoUrl = online.data ? await enviarFoto(lojaId, licenca.chave, produtoLocalId, filePath) : undefined
+      db.prepare("UPDATE produtos SET foto_path = ?, updated_at = datetime('now') WHERE id = ?")
+        .run(filePath, produtoLocalId)
+      return { ok: true, foto_url: fotoUrl, foto_path: filePath }
+    } catch (error) {
+      return { ok: false, erro: error instanceof Error ? error.message : String(error) }
+    }
   })
 
   ipcMain.handle('cardapio:sync', async () => {

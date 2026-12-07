@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Wallet, X, Plus, Minus, Clock, DollarSign, CreditCard, Smartphone, TrendingDown, Printer, History } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { formatCurrency, formatDateTime } from '../lib/utils'
+import MovimentacoesCaixa, { type MovimentacaoCaixa as Movimentacao } from '../components/MovimentacoesCaixa'
 
 interface SessaoAtiva {
   id: number
@@ -15,27 +16,20 @@ interface Resumo {
   credito: number
   total_entradas: number
   total_sangrias: number
-  saldo_esperado: number
-}
-interface Movimentacao {
-  id: number
-  tipo: 'entrada' | 'sangria' | 'suprimento'
-  forma_pagamento: string
-  valor: number
-  descricao: string
-  created_at: string
+  saldo_gaveta: number
 }
 interface SessaoHistorico {
   id: number
   abertura: string
-  fechamento: string
+  fechamento: string | null
+  valor_final?: number | null
   valor_inicial: number
   total_entradas: number
   total_sangrias: number
 }
 
 const MOCK_SESSAO: SessaoAtiva = { id: 1, abertura: new Date(Date.now() - 14400000).toISOString(), valor_inicial: 150 }
-const MOCK_RESUMO: Resumo = { dinheiro: 320.5, pix: 180, debito: 95.9, credito: 240, total_entradas: 836.4, total_sangrias: 100, saldo_esperado: 886.4 }
+const MOCK_RESUMO: Resumo = { dinheiro: 320.5, pix: 180, debito: 95.9, credito: 240, total_entradas: 836.4, total_sangrias: 100, saldo_gaveta: 370.5 }
 const MOCK_MOVS: Movimentacao[] = [
   { id: 1, tipo: 'entrada', forma_pagamento: 'dinheiro', valor: 73.8, descricao: 'Pedido #001', created_at: new Date(Date.now() - 10800000).toISOString() },
   { id: 2, tipo: 'entrada', forma_pagamento: 'pix', valor: 57.8, descricao: 'Pedido #002', created_at: new Date(Date.now() - 7200000).toISOString() },
@@ -61,6 +55,9 @@ export default function Caixa() {
   const [historico, setHistorico] = useState<SessaoHistorico[]>([])
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState<'atual' | 'historico'>('atual')
+  const [sessaoHistorico, setSessaoHistorico] = useState<number | null>(null)
+  const [movsHistorico, setMovsHistorico] = useState<Movimentacao[] | null>(null)
+  const [erroHistorico, setErroHistorico] = useState(false)
 
   const [abrirModal, setAbrirModal] = useState(false)
   const [valorInicial, setValorInicial] = useState('')
@@ -75,6 +72,16 @@ export default function Caixa() {
   const useMock = !window.api
 
   useEffect(() => { load() }, [])
+  useEffect(() => {
+    if (sessaoHistorico === null || tab !== 'historico') return
+    let atual = true
+    setMovsHistorico(null)
+    setErroHistorico(false)
+    const consulta = useMock ? Promise.resolve(MOCK_MOVS) : window.api.caixa.listMovimentacoes(sessaoHistorico)
+    consulta.then(dados => { if (atual) setMovsHistorico(dados) })
+      .catch(() => { if (atual) setErroHistorico(true) })
+    return () => { atual = false }
+  }, [sessaoHistorico, tab, useMock])
 
   async function load() {
     setLoading(true)
@@ -107,7 +114,7 @@ export default function Caixa() {
     try {
       if (useMock) {
         setSessao({ id: Date.now(), abertura: new Date().toISOString(), valor_inicial: v })
-        setResumo({ dinheiro: 0, pix: 0, debito: 0, credito: 0, total_entradas: 0, total_sangrias: 0, saldo_esperado: v })
+        setResumo({ dinheiro: 0, pix: 0, debito: 0, credito: 0, total_entradas: 0, total_sangrias: 0, saldo_gaveta: v })
         setMovs([])
         toast.success('Caixa aberto!')
         setAbrirModal(false)
@@ -148,8 +155,8 @@ export default function Caixa() {
       if (useMock) {
         const newMov: Movimentacao = { id: Date.now(), tipo, forma_pagamento: 'dinheiro', valor: v, descricao: movForm.descricao, created_at: new Date().toISOString() }
         setMovs(prev => [newMov, ...prev])
-        if (tipo === 'sangria') setResumo(r => r ? { ...r, total_sangrias: r.total_sangrias + v, saldo_esperado: r.saldo_esperado - v } : r)
-        else setResumo(r => r ? { ...r, saldo_esperado: r.saldo_esperado + v } : r)
+        if (tipo === 'sangria') setResumo(r => r ? { ...r, total_sangrias: r.total_sangrias + v, saldo_gaveta: r.saldo_gaveta - v } : r)
+        else setResumo(r => r ? { ...r, saldo_gaveta: r.saldo_gaveta + v } : r)
         toast.success(tipo === 'sangria' ? 'Sangria registrada' : 'Suprimento registrado')
         setSangriaModa(false)
         setSuprimentoModal(false)
@@ -166,7 +173,9 @@ export default function Caixa() {
     finally { setSaving(false) }
   }
 
-  const diferenca = resumo ? parseFloat(contagemFisica.replace(',', '.') || '0') - resumo.saldo_esperado : 0
+  const diferenca = resumo
+    ? (Math.round((parseFloat(contagemFisica.replace(',', '.')) || 0) * 100) - Math.round(resumo.saldo_gaveta * 100)) / 100
+    : 0
 
   if (loading) return <div className="flex items-center justify-center h-full" style={{ color: 'var(--text-secondary)' }}>Carregando...</div>
 
@@ -190,7 +199,14 @@ export default function Caixa() {
         )}
       </div>
 
-      {!sessao ? (
+      <div className="flex gap-1 px-4 border-b" style={{ borderColor: 'var(--border)' }}>
+        {([['atual', 'Sessão Atual'], ['historico', 'Histórico']] as const).map(([k, l]) => (
+          <button key={k} onClick={() => setTab(k)} className="px-4 py-2 text-sm font-medium border-b-2"
+            style={{ borderColor: tab === k ? '#F5A623' : 'transparent', color: tab === k ? '#F5A623' : 'var(--text-secondary)' }}>{l}</button>
+        ))}
+      </div>
+
+      {!sessao && tab === 'atual' ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-6">
           <div className="w-20 h-20 rounded-full flex items-center justify-center" style={{ background: '#F5A62322' }}>
             <Wallet className="w-10 h-10" style={{ color: '#F5A623' }} />
@@ -204,17 +220,8 @@ export default function Caixa() {
           </button>
         </div>
       ) : (
-        <>
-          {/* Tabs */}
-          <div className="flex gap-1 px-4 border-b" style={{ borderColor: 'var(--border)' }}>
-            {[['atual', 'Sessão Atual'], ['historico', 'Histórico']].map(([k, l]) => (
-              <button key={k} onClick={() => setTab(k as any)} className="px-4 py-2 text-sm font-medium border-b-2"
-                style={{ borderColor: tab === k ? '#F5A623' : 'transparent', color: tab === k ? '#F5A623' : 'var(--text-secondary)' }}>{l}</button>
-            ))}
-          </div>
-
           <div className="flex-1 overflow-y-auto p-4">
-            {tab === 'atual' && resumo && (
+            {tab === 'atual' && sessao && resumo && (
               <>
                 {/* Status bar */}
                 <div className="flex items-center gap-4 mb-4 p-3 rounded-xl text-sm" style={{ background: '#22C55E11', border: '1px solid #22C55E33' }}>
@@ -240,7 +247,7 @@ export default function Caixa() {
                   {[
                     { label: 'Total Entradas', value: resumo.total_entradas, color: '#22C55E' },
                     { label: 'Total Sangrias', value: resumo.total_sangrias, color: '#EF4444' },
-                    { label: 'Saldo Esperado', value: resumo.saldo_esperado, color: '#F5A623' },
+                    { label: 'Saldo na gaveta', value: resumo.saldo_gaveta, color: '#F5A623' },
                   ].map(c => (
                     <div key={c.label} className="rounded-xl p-4" style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
                       <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>{c.label}</p>
@@ -251,35 +258,15 @@ export default function Caixa() {
 
                 {/* Movements */}
                 <h3 className="text-sm font-semibold mb-3" style={{ color: 'var(--text-primary)' }}>Movimentações da Sessão</h3>
-                <table className="w-full text-sm">
-                  <thead><tr style={{ borderBottom: '1px solid var(--border)' }}>
-                    {['Data/Hora', 'Tipo', 'Forma', 'Descrição', 'Valor'].map(h => <th key={h} className="pb-2 text-left px-2 font-semibold" style={{ color: 'var(--text-secondary)' }}>{h}</th>)}
-                  </tr></thead>
-                  <tbody>
-                    {movs.map(m => (
-                      <tr key={m.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                        <td className="py-2 px-2 text-xs" style={{ color: 'var(--text-secondary)' }}>{formatDateTime(m.created_at)}</td>
-                        <td className="py-2 px-2">
-                          <span className="px-2 py-0.5 rounded-full text-xs font-medium" style={{ background: m.tipo === 'entrada' ? '#22C55E22' : '#EF444422', color: m.tipo === 'entrada' ? '#22C55E' : '#EF4444' }}>
-                            {m.tipo === 'entrada' ? 'Entrada' : m.tipo === 'sangria' ? 'Sangria' : 'Suprimento'}
-                          </span>
-                        </td>
-                        <td className="py-2 px-2 text-xs capitalize" style={{ color: 'var(--text-secondary)' }}>{m.forma_pagamento}</td>
-                        <td className="py-2 px-2 text-xs" style={{ color: 'var(--text-secondary)' }}>{m.descricao}</td>
-                        <td className="py-2 px-2 font-bold" style={{ color: m.tipo === 'entrada' ? '#22C55E' : '#EF4444' }}>
-                          {m.tipo === 'entrada' ? '+' : '-'}{formatCurrency(m.valor)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                <MovimentacoesCaixa movimentos={movs} />
               </>
             )}
 
             {tab === 'historico' && (
+              <>
               <table className="w-full text-sm">
                 <thead><tr style={{ borderBottom: '1px solid var(--border)' }}>
-                  {['Abertura', 'Fechamento', 'Valor Inicial', 'Entradas', 'Sangrias', 'Saldo Final'].map(h => <th key={h} className="pb-2 text-left px-2 font-semibold" style={{ color: 'var(--text-secondary)' }}>{h}</th>)}
+                  {['Abertura', 'Fechamento', 'Valor inicial', 'Entradas', 'Sangrias', 'Contagem final', 'Detalhes'].map(h => <th key={h} className="pb-2 text-left px-2 font-semibold" style={{ color: 'var(--text-secondary)' }}>{h}</th>)}
                 </tr></thead>
                 <tbody>
                   {historico.map(h => (
@@ -289,14 +276,33 @@ export default function Caixa() {
                       <td className="py-3 px-2" style={{ color: 'var(--text-primary)' }}>{formatCurrency(h.valor_inicial)}</td>
                       <td className="py-3 px-2 font-semibold" style={{ color: '#22C55E' }}>{formatCurrency(h.total_entradas)}</td>
                       <td className="py-3 px-2 font-semibold" style={{ color: '#EF4444' }}>{formatCurrency(h.total_sangrias)}</td>
-                      <td className="py-3 px-2 font-bold" style={{ color: '#F5A623' }}>{formatCurrency(h.valor_inicial + h.total_entradas - h.total_sangrias)}</td>
+                      <td className="py-3 px-2 font-bold" style={{ color: '#F5A623' }}>{h.valor_final == null ? '—' : formatCurrency(h.valor_final)}</td>
+                      <td className="py-3 px-2">
+                        <button className="text-xs underline" style={{ color: '#F5A623' }}
+                          aria-expanded={sessaoHistorico === h.id}
+                          onClick={() => {
+                            setMovsHistorico(null)
+                            setErroHistorico(false)
+                            setSessaoHistorico(sessaoHistorico === h.id ? null : h.id)
+                          }}>
+                          {sessaoHistorico === h.id ? 'Ocultar movimentações' : 'Ver movimentações'}
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+              {sessaoHistorico !== null && (
+                <section className="mt-4 rounded-xl p-4" style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
+                  <h3 className="text-sm font-semibold mb-3">Movimentações de {formatDateTime(historico.find(h => h.id === sessaoHistorico)?.abertura)}</h3>
+                  {erroHistorico ? <p role="alert" className="text-xs text-red-400">Erro ao carregar as movimentações.</p>
+                    : movsHistorico ? <MovimentacoesCaixa key={sessaoHistorico} movimentos={movsHistorico} />
+                      : <p className="text-xs">Carregando movimentações...</p>}
+                </section>
+              )}
+              </>
             )}
           </div>
-        </>
       )}
 
       {/* Abrir Modal */}
@@ -364,8 +370,8 @@ export default function Caixa() {
             <div className="p-4 space-y-4">
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div className="p-3 rounded-lg" style={{ background: 'var(--bg)' }}>
-                  <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Saldo esperado</p>
-                  <p className="text-lg font-bold" style={{ color: '#F5A623' }}>{formatCurrency(resumo.saldo_esperado)}</p>
+                  <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Saldo esperado na gaveta</p>
+                  <p className="text-lg font-bold" style={{ color: '#F5A623' }}>{formatCurrency(resumo.saldo_gaveta)}</p>
                 </div>
                 <div className="p-3 rounded-lg" style={{ background: 'var(--bg)' }}>
                   <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Diferença</p>

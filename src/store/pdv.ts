@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { aplicarDesconto, arredondarDinheiro, percentualDesconto } from '../../electron/lib/valores'
 
 export interface ItemCarrinho {
   id: string
@@ -43,14 +44,15 @@ export const usePdvStore = create<PdvState>((set, get) => ({
       set(s => ({
         itens: s.itens.map(i =>
           i.produto_unidade_id === item.produto_unidade_id
-            ? { ...i, quantidade: i.quantidade + item.quantidade, total: (i.quantidade + item.quantidade) * i.preco_unitario * (1 - i.desconto / 100) }
+            ? { ...i, quantidade: i.quantidade + item.quantidade, total: aplicarDesconto((i.quantidade + item.quantidade) * i.preco_unitario, i.desconto) }
             : i
         )
       }))
     } else {
       const id = `${item.produto_unidade_id}-${Date.now()}`
-      const total = item.quantidade * item.preco_unitario * (1 - (item.desconto || 0) / 100)
-      set(s => ({ itens: [...s.itens, { ...item, id, desconto: item.desconto || 0, total }] }))
+      const desconto = percentualDesconto(item.desconto)
+      const total = aplicarDesconto(item.quantidade * item.preco_unitario, desconto)
+      set(s => ({ itens: [...s.itens, { ...item, id, desconto, total }] }))
     }
   },
 
@@ -63,29 +65,26 @@ export const usePdvStore = create<PdvState>((set, get) => ({
     }
     set(s => ({
       itens: s.itens.map(i =>
-        i.id === id ? { ...i, quantidade, total: quantidade * i.preco_unitario * (1 - i.desconto / 100) } : i
+        i.id === id ? { ...i, quantidade, total: aplicarDesconto(quantidade * i.preco_unitario, i.desconto) } : i
       )
     }))
   },
 
   updateDesconto: (id, desconto) => {
+    const percentual = percentualDesconto(desconto)
     set(s => ({
       itens: s.itens.map(i =>
-        i.id === id ? { ...i, desconto, total: i.quantidade * i.preco_unitario * (1 - desconto / 100) } : i
+        i.id === id ? { ...i, desconto: percentual, total: aplicarDesconto(i.quantidade * i.preco_unitario, percentual) } : i
       )
     }))
   },
 
-  setDescontoGlobal: (desconto) => set({ desconto_global: desconto }),
+  setDescontoGlobal: (desconto) => set({ desconto_global: percentualDesconto(desconto) }),
   setCliente: (cliente) => set({ cliente }),
   setObservacao: (observacao) => set({ observacao }),
 
   limpar: () => set({ itens: [], cliente: null, desconto_global: 0, observacao: '' }),
 
-  subtotal: () => get().itens.reduce((s, i) => s + i.total, 0),
-  total: () => {
-    const sub = get().subtotal()
-    const desc = get().desconto_global
-    return sub * (1 - desc / 100)
-  },
+  subtotal: () => arredondarDinheiro(get().itens.reduce((s, i) => s + i.total, 0)),
+  total: () => aplicarDesconto(get().subtotal(), get().desconto_global),
 }))

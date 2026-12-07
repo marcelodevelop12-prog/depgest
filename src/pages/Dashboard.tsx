@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ShoppingCart, Package, Clock, CheckCircle, AlertTriangle, TrendingUp, Users, Wallet } from 'lucide-react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts'
-import { formatCurrency, formatDateTime, statusLabel } from '../lib/utils'
+import { dataLocal, formatCurrency, formatDateTime, statusLabel } from '../lib/utils'
 import { useNavigate } from 'react-router-dom'
 
 interface DashData {
@@ -50,11 +50,13 @@ export default function Dashboard() {
     }
 
     try {
-      const hoje = new Date().toISOString().split('T')[0]
-      const inicioPeriodo = new Date(Date.now() - (diasVendas - 1) * 86400000).toISOString().split('T')[0]
+      const agora = new Date()
+      const hoje = dataLocal(agora)
+      const inicioPeriodo = new Date(agora)
+      inicioPeriodo.setDate(agora.getDate() - (diasVendas - 1))
       const [pedidos, vendas, estoque, caixa, clientes] = await Promise.all([
         window.api.pedidos.list({ data: hoje }),
-        window.api.relatorios.vendas({ inicio: inicioPeriodo + ' 00:00:00', fim: hoje + ' 23:59:59' }),
+        window.api.relatorios.vendas({ inicio: dataLocal(inicioPeriodo), fim: hoje }),
         window.api.estoque.alertas(),
         window.api.caixa.getResumo(),
         window.api.clientes.list({ com_fiado: true }),
@@ -69,8 +71,9 @@ export default function Dashboard() {
       const porDia: Record<string, number> = {}
       for (const d of vendas?.totalPorDia || []) porDia[String(d.data)] = d.total || 0
       const vendasSemana = Array.from({ length: diasVendas }, (_, i) => {
-        const dt = new Date(Date.now() - (diasVendas - 1 - i) * 86400000)
-        const iso = dt.toISOString().split('T')[0]
+        const dt = new Date(inicioPeriodo)
+        dt.setDate(inicioPeriodo.getDate() + i)
+        const iso = dataLocal(dt)
         const [, m, dia] = iso.split('-')
         return { data: `${dia}/${m}`, total: porDia[iso] || 0 }
       })

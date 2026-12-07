@@ -79,6 +79,7 @@ export default function App() {
   const { setTema, setLicenca, setLoja } = useAppStore()
 
   useEffect(() => {
+    let montado = true
     async function init() {
       // Se não estiver no Electron (dev web), simula app
       if (!window.api) {
@@ -88,6 +89,7 @@ export default function App() {
 
       // Carrega tema
       const config = await window.api.config.get()
+      if (!montado) return
       setTema((config.tema as 'dark' | 'light') || 'dark')
       if (config.tema === 'light') {
         document.documentElement.classList.add('light')
@@ -95,23 +97,26 @@ export default function App() {
 
       // Verifica licença
       const licenca = await window.api.licenca.get()
-      if (!licenca || !licenca.ativa) {
+      if (!montado) return
+      if (!licenca?.chave) {
         setStatus('sem-licenca')
         return
       }
-
-      setLicenca(licenca)
 
       // Protetor: revalida a licença no servidor (heartbeat de abertura)
       const val = await window.api.licenca.validar()
-      if (val && !val.liberado) {
-        setBloqueioMsg(val.motivo || 'Licença bloqueada. Entre em contato com o suporte DepGest.')
+      if (!montado) return
+      if (!val?.liberado) {
+        setBloqueioMsg(val?.motivo || 'Licença bloqueada. Entre em contato com o suporte DepGest.')
         setStatus('sem-licenca')
         return
       }
+      setLicenca({ ...licenca, ativa: 1 })
+      if (!licenca.ativa) window.api.cardapio.initRealtime()
 
       // Verifica se loja está configurada
       const loja = await window.api.config.getLoja()
+      if (!montado) return
       if (!loja?.nome) {
         setStatus('onboarding')
         return
@@ -122,6 +127,7 @@ export default function App() {
     }
 
     init()
+    return () => { montado = false }
   }, [setTema, setLicenca, setLoja])
 
   // Protetor: revalida a licença a cada 4 horas em segundo plano.

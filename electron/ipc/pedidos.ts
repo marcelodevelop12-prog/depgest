@@ -1,5 +1,7 @@
 import { ipcMain } from 'electron'
 import { getDb } from '../database'
+import { aplicarDesconto, arredondarDinheiro, percentualDesconto } from '../lib/valores'
+import { validarRacha, type ParteRacha } from '../lib/racha'
 import crypto from 'crypto'
 import { supabaseAdmin as supabase } from '../lib/supabase'
 
@@ -13,6 +15,11 @@ function gerarNumero(): string {
 
 function gerarToken(): string {
   return crypto.randomBytes(8).toString('hex').toUpperCase()
+}
+
+function pagamentosPedido(db: ReturnType<typeof getDb>, pedidoId: number) {
+  return db.prepare('SELECT id, meio, valor_centavos, recebido_centavos FROM pedido_pagamentos WHERE pedido_id = ? ORDER BY id')
+    .all(pedidoId) as (ParteRacha & { id: number })[]
 }
 
 // Preço de venda oficial do catálogo — nunca confiar no preço que vem do renderer,
@@ -40,11 +47,12 @@ function resolverItensComPreco(db: any, itens: any[]): any[] {
   return itens.map((item: any) => {
     if (!item.produto_id) return item
     const precoOficial = precoOficialUnidade(db, item.produto_id, item.produto_unidade_id)
-    const desconto = item.desconto || 0
+    const desconto = percentualDesconto(Number(item.desconto ?? 0))
     return {
       ...item,
       preco_unitario: precoOficial,
-      total: precoOficial * item.quantidade - desconto,
+      desconto,
+      total: aplicarDesconto(precoOficial * item.quantidade, desconto),
     }
   })
 }
@@ -100,16 +108,25 @@ function estornarPedido(db: any, pedidoId: number, motivo: string) {
     db.prepare('UPDATE clientes SET saldo_fiado = ? WHERE id = ?').run(saldoPost, pedido.cliente_id)
   }
 
-  const caixaEntrada = db.prepare(`
-    SELECT * FROM caixa_movimentacoes WHERE referencia_pedido_id = ? AND tipo = 'entrada' LIMIT 1
-  `).get(pedidoId) as any
-  if (caixaEntrada) {
+  const caixaEntradas = db.prepare(`
+    SELECT * FROM caixa_movimentacoes WHERE referencia_pedido_id = ? AND tipo = 'entrada' ORDER BY id
+  `).all(pedidoId) as any[]
+  if (caixaEntradas.length > 0) {
     const sessaoAberta = db.prepare("SELECT id FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get() as any
-    const sessaoId = sessaoAberta?.id || caixaEntrada.sessao_id
-    db.prepare(`
-      INSERT INTO caixa_movimentacoes (sessao_id, tipo, valor, descricao, forma_pagamento, referencia_pedido_id)
-      VALUES (?, 'saida', ?, ?, ?, ?)
-    `).run(sessaoId, caixaEntrada.valor, `Estorno cancelamento pedido #${pedido.numero}`, caixaEntrada.forma_pagamento, pedidoId)
+    if (!sessaoAberta && caixaEntradas.some(entrada => entrada.pagamento_pedido_id && entrada.forma_pagamento === 'dinheiro')) {
+      throw new Error('Abra o caixa para registrar a devolução em dinheiro deste racha.')
+    }
+    const registrarEstorno = db.prepare(`
+      INSERT INTO caixa_movimentacoes (sessao_id, tipo, valor, descricao, forma_pagamento, referencia_pedido_id, pagamento_pedido_id)
+      VALUES (?, 'saida', ?, ?, ?, ?, ?)
+    `)
+    for (const entrada of caixaEntradas) {
+      const descricao = entrada.pagamento_pedido_id
+        ? `Estorno · ${entrada.descricao}`
+        : `Estorno cancelamento pedido #${pedido.numero}`
+      registrarEstorno.run(sessaoAberta?.id ?? entrada.sessao_id, entrada.valor,
+        descricao, entrada.forma_pagamento, pedidoId, entrada.pagamento_pedido_id)
+    }
   }
 
   db.prepare(`UPDATE pedidos SET status = 'cancelado', motivo_cancelamento = ?, updated_at = datetime('now') WHERE id = ?`)
@@ -169,7 +186,7 @@ export function registerPedidoHandlers() {
       params.push(filters.status)
     }
     if (filters.data) {
-      sql += ' AND date(p.created_at) = ?'
+      sql += ' AND data_local(p.created_at) = ?'
       params.push(filters.data)
     }
     if (filters.origem) {
@@ -178,7 +195,10 @@ export function registerPedidoHandlers() {
     }
 
     sql += ' GROUP BY p.id ORDER BY p.created_at DESC'
-    if (filters.limit) sql += ` LIMIT ${filters.limit}`
+    if (Number.isSafeInteger(filters.limit) && filters.limit > 0) {
+      sql += ' LIMIT ?'
+      params.push(filters.limit)
+    }
 
     return db.prepare(sql).all(...params)
   })
@@ -186,37 +206,77 @@ export function registerPedidoHandlers() {
   ipcMain.handle('pedidos:get', (_, id: number) => {
     const db = getDb()
     const pedido = db.prepare('SELECT * FROM pedidos WHERE id = ?').get(id)
+    if (!pedido) return null
     const itens = db.prepare('SELECT ip.*, pu.tipo FROM itens_pedido ip LEFT JOIN produto_unidades pu ON pu.id = ip.produto_unidade_id WHERE ip.pedido_id = ?').all(id)
-    return { ...pedido as any, itens }
+    return { ...pedido as any, itens, pagamentos: pagamentosPedido(db, id) }
   })
 
   ipcMain.handle('pedidos:create', async (_, data: any) => {
     const db = getDb()
-    const numero = gerarNumero()
     const token = gerarToken()
 
     const origem = data.origem || 'balcao'
+    const racha = data.pagamentos !== undefined || data.forma_pagamento === 'racha'
+    if (racha && (origem !== 'balcao' || data.forma_pagamento !== 'racha' ||
+        typeof data.operacao_racha !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(data.operacao_racha) ||
+        data.forma_pagamento2 || data.valor_pago2 != null)) {
+      throw new Error('Dados de pagamento do racha inválidos.')
+    }
+    const dadosRachaHash = racha ? crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex') : null
     // Venda de balcão já está concluída no momento do pagamento — não entra na
     // esteira de delivery (novo → separando → a_caminho → entregue). Só pedidos
     // online seguem o fluxo de entrega.
     const statusInicial = origem === 'balcao' ? 'entregue' : 'novo'
 
     const tx = db.transaction(() => {
+      if (racha) {
+        const anterior = db.prepare('SELECT * FROM pedidos WHERE operacao_racha = ?').get(data.operacao_racha) as any
+        if (anterior) {
+          if (anterior.dados_racha_hash !== dadosRachaHash || anterior.status === 'cancelado') {
+            throw new Error('Esta confirmação já pertence a outra venda ou foi cancelada.')
+          }
+          const { id, numero, token_rastreio, subtotal, desconto, total, troco, forma_pagamento,
+            forma_pagamento2, valor_pago, valor_pago2 } = anterior
+          const itens = db.prepare('SELECT * FROM itens_pedido WHERE pedido_id = ? ORDER BY id').all(id)
+          return { id, numero, token: token_rastreio, itens, subtotal, desconto, total, troco, forma_pagamento,
+            forma_pagamento2, valor_pago, valor_pago2, pagamentos: pagamentosPedido(db, id) }
+        }
+      }
       // Preço vem do catálogo, nunca do renderer — quantidade/desconto seguem sendo
       // decisão do operador no caixa.
       const itensResolvidos = resolverItensComPreco(db, data.itens)
-      const subtotal = itensResolvidos.reduce((s: number, i: any) => s + i.total, 0)
-      const desconto = data.desconto || 0
+      const subtotal = arredondarDinheiro(itensResolvidos.reduce((s: number, i: any) => s + i.total, 0))
+      const desconto = percentualDesconto(Number(data.desconto ?? 0))
       const taxaEntrega = data.taxa_entrega || 0
-      const total = subtotal - desconto + taxaEntrega
+      const total = arredondarDinheiro(aplicarDesconto(subtotal, desconto) + taxaEntrega)
+      if (data.total !== undefined && arredondarDinheiro(Number(data.total)) !== total) {
+        throw new Error('O preço do catálogo mudou. Confira os itens no PDV antes de confirmar a venda.')
+      }
+      const pagamentos = racha ? validarRacha(data.pagamentos, Math.round(total * 100)) : []
+      const sessao = db.prepare("SELECT id FROM caixa_sessoes WHERE status = 'aberto' ORDER BY id DESC LIMIT 1").get() as { id: number } | undefined
+      if (racha && !sessao) throw new Error('Abra o caixa antes de confirmar o racha.')
+      const valorPago = racha ? pagamentos.reduce((soma, parte) => soma + parte.recebido_centavos, 0) / 100
+        : arredondarDinheiro(Number(data.valor_pago ?? total))
+      const valorPago2 = data.forma_pagamento2 ? arredondarDinheiro(Number(data.valor_pago2 ?? 0)) : null
+      if (!Number.isFinite(valorPago) || valorPago < 0 ||
+          (valorPago2 !== null && (!Number.isFinite(valorPago2) || valorPago2 < 0))) {
+        throw new Error('Valor recebido inválido.')
+      }
+      const valorRecebido = arredondarDinheiro(valorPago + (valorPago2 ?? 0))
+      if (data.forma_pagamento !== 'fiado' && valorRecebido < total) {
+        throw new Error('O valor recebido é menor que o total da venda.')
+      }
+      const troco = racha ? pagamentos.reduce((soma, parte) => soma + parte.recebido_centavos - parte.valor_centavos, 0) / 100
+        : data.forma_pagamento === 'dinheiro' ? arredondarDinheiro(valorRecebido - total) : 0
+      const numero = gerarNumero()
 
       const result = db.prepare(`
         INSERT INTO pedidos (numero, cliente_id, cliente_nome, cliente_telefone, cliente_endereco,
           origem, status, forma_pagamento, forma_pagamento2, valor_pago, valor_pago2,
-          subtotal, desconto, taxa_entrega, total, troco, observacao, token_rastreio, pedido_online_id)
+          subtotal, desconto, taxa_entrega, total, troco, observacao, token_rastreio, pedido_online_id, operacao_racha, dados_racha_hash)
         VALUES (@numero, @cliente_id, @cliente_nome, @cliente_telefone, @cliente_endereco,
           @origem, @status, @forma_pagamento, @forma_pagamento2, @valor_pago, @valor_pago2,
-          @subtotal, @desconto, @taxa_entrega, @total, @troco, @observacao, @token, @pedido_online_id)
+          @subtotal, @desconto, @taxa_entrega, @total, @troco, @observacao, @token, @pedido_online_id, @operacao_racha, @dados_racha_hash)
       `).run({
         numero, token,
         cliente_id: data.cliente_id || null,
@@ -227,15 +287,17 @@ export function registerPedidoHandlers() {
         status: statusInicial,
         forma_pagamento: data.forma_pagamento,
         forma_pagamento2: data.forma_pagamento2 || null,
-        valor_pago: data.valor_pago || total,
-        valor_pago2: data.valor_pago2 || null,
+        valor_pago: valorPago,
+        valor_pago2: valorPago2,
         subtotal,
         desconto,
         taxa_entrega: taxaEntrega,
         total,
-        troco: data.troco || 0,
+        troco,
         observacao: data.observacao || null,
         pedido_online_id: data.pedido_online_id || null,
+        operacao_racha: racha ? data.operacao_racha : null,
+        dados_racha_hash: dadosRachaHash,
       })
 
       const pedidoId = result.lastInsertRowid as number
@@ -261,22 +323,36 @@ export function registerPedidoHandlers() {
       }
 
       // Caixa
-      const sessao = db.prepare("SELECT id FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get() as any
-      if (sessao && data.forma_pagamento !== 'fiado') {
+      if (racha && sessao) {
+        const registrarParte = db.prepare(`
+          INSERT INTO pedido_pagamentos (pedido_id, meio, valor_centavos, recebido_centavos) VALUES (?, ?, ?, ?)
+        `)
+        const registrarEntrada = db.prepare(`
+          INSERT INTO caixa_movimentacoes (sessao_id, tipo, valor, descricao, forma_pagamento, referencia_pedido_id, pagamento_pedido_id)
+          VALUES (?, 'entrada', ?, ?, ?, ?, ?)
+        `)
+        for (const [indice, parte] of pagamentos.entries()) {
+          const id = registrarParte.run(pedidoId, parte.meio, parte.valor_centavos, parte.recebido_centavos).lastInsertRowid
+          registrarEntrada.run(sessao.id, parte.valor_centavos / 100,
+            `Venda #${numero} · Racha ${indice + 1}/${pagamentos.length}`, parte.meio, pedidoId, id)
+        }
+      } else if (sessao && data.forma_pagamento !== 'fiado') {
         db.prepare(`
           INSERT INTO caixa_movimentacoes (sessao_id, tipo, valor, descricao, forma_pagamento, referencia_pedido_id)
           VALUES (?, 'entrada', ?, ?, ?, ?)
         `).run(sessao.id, total, `Venda #${numero}`, data.forma_pagamento, pedidoId)
       }
 
-      return pedidoId
+      return { id: pedidoId, numero, token, itens: itensResolvidos, subtotal, desconto, total, troco,
+        forma_pagamento: data.forma_pagamento, forma_pagamento2: data.forma_pagamento2 || null,
+        valor_pago: valorPago, valor_pago2: valorPago2, pagamentos: racha ? pagamentosPedido(db, pedidoId) : [] }
     })
 
-    const pedidoId = tx()
+    const pedido = tx.immediate()
     // Sync Supabase em background
-    syncPedidoSupabase(pedidoId).catch(() => {})
+    syncPedidoSupabase(pedido.id).catch(() => {})
 
-    return { id: pedidoId, numero, token }
+    return pedido
   })
 
   ipcMain.handle('pedidos:update-status', async (_, id: number, status: string, extra: any = {}) => {
@@ -290,7 +366,7 @@ export function registerPedidoHandlers() {
 
     if (status === 'cancelado') {
       const tx = db.transaction(() => estornarPedido(db, id, extra.motivo_cancelamento || extra.motivo || null))
-      tx()
+      tx.immediate()
     } else if (extra.motoboy_id) {
       db.prepare('UPDATE pedidos SET status = ?, motoboy_id = ?, updated_at = datetime(\'now\') WHERE id = ?')
         .run(status, extra.motoboy_id, id)
@@ -312,7 +388,7 @@ export function registerPedidoHandlers() {
   ipcMain.handle('pedidos:cancel', async (_, id: number, motivo: string) => {
     const db = getDb()
     const tx = db.transaction(() => estornarPedido(db, id, motivo))
-    tx()
+    tx.immediate()
     syncPedidoSupabase(id).catch(() => {})
     return true
   })
@@ -430,8 +506,8 @@ export function registerPedidoHandlers() {
         // Preço vem do catálogo, nunca do payload do pedido online (que veio de um
         // formulário público na internet e pode ter sido adulterado antes do checkout).
         const itensResolvidos = resolverItensComPreco(db, itensBrutos)
-        const subtotal = itensResolvidos.reduce((s: number, i: any) => s + i.total, 0)
-        const total = subtotal + taxaEntregaOnline
+        const subtotal = arredondarDinheiro(itensResolvidos.reduce((s: number, i: any) => s + i.total, 0))
+        const total = arredondarDinheiro(subtotal + taxaEntregaOnline)
 
         // ── INSERT pedido ─────────────────────────────────────────────────
         const result = db.prepare(`

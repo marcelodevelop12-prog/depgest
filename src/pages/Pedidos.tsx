@@ -1,7 +1,9 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
+import { useSearchParams } from 'react-router-dom'
 import { MessageCircle, X, RefreshCw, Clock, CheckCircle, Truck, XCircle, ShoppingBag, Wifi, MapPin, CreditCard, FileText, ExternalLink } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { formatCurrency, formatDateTime, statusLabel, whatsappUrl, gerarLinkRastreio } from '../lib/utils'
+import { formatCurrency, formatDateTime, formaPagamentoLabel, statusLabel, whatsappUrl, gerarLinkRastreio } from '../lib/utils'
+import type { ParteRacha } from '../../electron/lib/racha'
 
 interface Item { nome: string; quantidade: number; preco_unitario: number }
 interface Pedido {
@@ -13,6 +15,7 @@ interface Pedido {
   itens: Item[]
   total: number
   origem: 'balcao' | 'online'
+  forma_pagamento?: string | null
   created_at: string
   token_rastreio?: string
   motoboy_nome?: string
@@ -61,6 +64,9 @@ export default function Pedidos() {
   const [actionLoading, setActionLoading] = useState<number | null>(null)
   const [detalhe, setDetalhe] = useState<any | null>(null)
   const [loadingDetalhe, setLoadingDetalhe] = useState(false)
+  const [searchParams, setSearchParams] = useSearchParams()
+  const pedidoSolicitado = Number(searchParams.get('pedido'))
+  const requisicaoDetalhe = useRef(0)
 
   const load = useCallback(async () => {
     if (!window.api) { setPedidos(MOCK_PEDIDOS); setMotoboys(MOCK_MOTOBOYS); setLoading(false); return }
@@ -93,18 +99,28 @@ export default function Pedidos() {
       if (!window.api) {
         setPedidos(prev => prev.map(p => p.id === pedido.id ? { ...p, status: novoStatus, ...extra } : p))
         toast.success(`Pedido ${novoStatus === 'entregue' ? 'entregue' : 'atualizado'}`)
-        return
+        return true
       }
       await window.api.pedidos.updateStatus(pedido.id, novoStatus, extra)
       toast.success('Status atualizado')
       load()
-    } catch { toast.error('Erro ao atualizar status') }
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error
+        ? err.message.replace(/^Error invoking remote method '[^']+': Error: /, '')
+        : 'Erro ao atualizar status')
+      return false
+    }
     finally { setActionLoading(null) }
   }
 
   async function cancelar() {
+    if (!cancelModal || actionLoading === cancelModal.id) return
     if (!cancelMotivo.trim()) { toast.error('Informe o motivo'); return }
-    await updateStatus(cancelModal!, 'cancelado', { motivo_cancelamento: cancelMotivo })
+    if (!await updateStatus(cancelModal, 'cancelado', { motivo_cancelamento: cancelMotivo })) return
+    setDetalhe((atual: any) => atual?.id === cancelModal.id
+      ? { ...atual, status: 'cancelado', motivo_cancelamento: cancelMotivo }
+      : atual)
     setCancelModal(null)
     setCancelMotivo('')
   }
@@ -117,16 +133,37 @@ export default function Pedidos() {
     setSelectedMotoboy(null)
   }
 
-  async function abrirDetalhe(p: Pedido) {
-    setDetalhe(p)
+  const abrirDetalhe = useCallback(async (id: number, parcial?: Pedido) => {
+    const requisicao = ++requisicaoDetalhe.current
+    setDetalhe(parcial ?? null)
     setLoadingDetalhe(true)
     try {
       if (window.api) {
-        const full = await window.api.pedidos.get(p.id)
+        const full = await window.api.pedidos.get(id)
+        if (requisicao !== requisicaoDetalhe.current) return
         if (full) setDetalhe(full)
+        else if (!parcial) toast.error('Venda não encontrada')
       }
-    } catch { /* mantém dados da lista */ }
-    finally { setLoadingDetalhe(false) }
+    } catch {
+      if (requisicao === requisicaoDetalhe.current) toast.error('Erro ao carregar detalhes da venda')
+    } finally {
+      if (requisicao === requisicaoDetalhe.current) setLoadingDetalhe(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (Number.isSafeInteger(pedidoSolicitado) && pedidoSolicitado > 0) abrirDetalhe(pedidoSolicitado)
+  }, [pedidoSolicitado, abrirDetalhe])
+
+  function fecharDetalhe() {
+    requisicaoDetalhe.current++
+    setDetalhe(null)
+    setLoadingDetalhe(false)
+    if (searchParams.has('pedido')) {
+      const params = new URLSearchParams(searchParams)
+      params.delete('pedido')
+      setSearchParams(params, { replace: true })
+    }
   }
 
   function openWhatsApp(p: Pedido) {
@@ -210,7 +247,7 @@ export default function Pedidos() {
               return (
                 <div key={p.id} className="rounded-xl overflow-hidden cursor-pointer hover:ring-1 hover:ring-white/10 transition-all"
                   style={{ background: 'var(--card)', border: `1px solid var(--border)` }}
-                  onClick={() => abrirDetalhe(p)}>
+                  onClick={() => abrirDetalhe(p.id, p)}>
                   {/* Card header */}
                   <div className="flex items-center justify-between px-4 py-3" style={{ borderBottom: '1px solid var(--border)' }}>
                     <div className="flex items-center gap-2">
@@ -218,6 +255,7 @@ export default function Pedidos() {
                       <span className="px-2 py-0.5 rounded-full text-xs font-medium flex items-center gap-1" style={{ background: cfg.bg, color: cfg.color }}>
                         <Icon className="w-3 h-3" /> {labelPedido(p.status, p.origem)}
                       </span>
+                      {p.forma_pagamento === 'racha' && <span className="text-xs font-medium text-amber-400">Racha</span>}
                     </div>
                     <div className="flex items-center gap-1">
                       <span className="px-2 py-0.5 rounded-full text-xs font-medium" style={{ background: p.origem === 'online' ? '#3B82F622' : '#6B728022', color: p.origem === 'online' ? '#3B82F6' : '#6B7280' }}>
@@ -282,7 +320,7 @@ export default function Pedidos() {
       {/* Painel de Detalhe */}
       {detalhe && (
         <div className="fixed inset-0 z-50 flex justify-end" style={{ background: 'rgba(0,0,0,0.5)' }}
-          onClick={() => setDetalhe(null)}>
+          onClick={fecharDetalhe}>
           <div className="w-full max-w-md h-full flex flex-col shadow-2xl overflow-hidden"
             style={{ background: 'var(--card)' }}
             onClick={e => e.stopPropagation()}>
@@ -305,7 +343,7 @@ export default function Pedidos() {
                   )
                 })()}
               </div>
-              <button onClick={() => setDetalhe(null)}>
+              <button onClick={fecharDetalhe}>
                 <X className="w-5 h-5" style={{ color: 'var(--text-secondary)' }} />
               </button>
             </div>
@@ -380,10 +418,23 @@ export default function Pedidos() {
                 </div>
                 <div className="flex items-center gap-1.5 text-xs pt-1" style={{ color: 'var(--text-secondary)' }}>
                   <CreditCard className="w-3.5 h-3.5" />
-                  {detalhe.forma_pagamento || '—'}
-                  {detalhe.forma_pagamento2 && ` + ${detalhe.forma_pagamento2}`}
-                  {(detalhe.troco ?? 0) > 0 && ` • Troco: ${formatCurrency(detalhe.troco)}`}
+                  {formaPagamentoLabel(detalhe.forma_pagamento)}
+                  {detalhe.forma_pagamento2 && ` + ${formaPagamentoLabel(detalhe.forma_pagamento2)}`}
+                  {detalhe.forma_pagamento !== 'racha' && (detalhe.troco ?? 0) > 0 && ` • Troco: ${formatCurrency(detalhe.troco)}`}
                 </div>
+                {detalhe.pagamentos?.map((parte: ParteRacha & { id: number }, indice: number) => (
+                  <div key={parte.id} className="text-sm">
+                    <div className="flex justify-between">
+                      <span>{indice + 1}. {formaPagamentoLabel(parte.meio)}</span>
+                      <span>{formatCurrency(parte.valor_centavos / 100)}</span>
+                    </div>
+                    {parte.recebido_centavos > parte.valor_centavos && (
+                      <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                        Recebido {formatCurrency(parte.recebido_centavos / 100)} · Troco {formatCurrency((parte.recebido_centavos - parte.valor_centavos) / 100)}
+                      </p>
+                    )}
+                  </div>
+                ))}
               </div>
 
               {/* Observação */}
@@ -392,6 +443,14 @@ export default function Pedidos() {
                   <p className="text-xs font-semibold uppercase tracking-wide mb-1" style={{ color: 'var(--text-secondary)' }}>Observação</p>
                   <p className="text-sm" style={{ color: 'var(--text-primary)' }}>{detalhe.observacao}</p>
                 </div>
+              )}
+
+              {detalhe.forma_pagamento === 'racha' && detalhe.status !== 'cancelado' && !loadingDetalhe && (
+                <button onClick={() => { setCancelModal(detalhe); setCancelMotivo('') }}
+                  className="w-full py-2 rounded-xl text-sm font-medium"
+                  style={{ background: '#EF444422', color: '#EF4444', border: '1px solid #EF444444' }}>
+                  Cancelar venda
+                </button>
               )}
 
               {/* Rastreio — só para pedidos online (balcão não tem entrega) */}
@@ -424,6 +483,11 @@ export default function Pedidos() {
               <button onClick={() => setCancelModal(null)}><X className="w-5 h-5" style={{ color: 'var(--text-secondary)' }} /></button>
             </div>
             <div className="p-4 space-y-3">
+              {cancelModal.forma_pagamento === 'racha' && (
+                <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  O sistema registra o estorno de cada parte. Faça as devoluções diretamente nos meios em que recebeu os pagamentos.
+                </p>
+              )}
               <div>
                 <label className="block text-xs font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>Motivo do cancelamento *</label>
                 <textarea rows={3} className="w-full px-3 py-2 rounded-lg text-sm outline-none resize-none" style={{ background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text-primary)' }}
@@ -431,7 +495,8 @@ export default function Pedidos() {
               </div>
               <div className="flex gap-2">
                 <button onClick={() => setCancelModal(null)} className="flex-1 px-3 py-2 rounded-lg text-sm" style={{ color: 'var(--text-secondary)', border: '1px solid var(--border)' }}>Voltar</button>
-                <button onClick={cancelar} className="flex-1 px-3 py-2 rounded-lg text-sm font-medium text-white" style={{ background: '#EF4444' }}>Confirmar Cancelamento</button>
+                <button onClick={cancelar} disabled={actionLoading === cancelModal.id}
+                  className="flex-1 px-3 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-50" style={{ background: '#EF4444' }}>Confirmar Cancelamento</button>
               </div>
             </div>
           </div>

@@ -1,7 +1,8 @@
-import { app, BrowserWindow, ipcMain, shell, dialog, Notification, protocol, net } from 'electron'
+import { app, BrowserWindow, ipcMain, shell, dialog, Notification, protocol } from 'electron'
 import { autoUpdater } from 'electron-updater'
 import path from 'path'
 import { initDatabase, getDb } from './database'
+import { servirFotoProduto } from './lib/fotos-produtos'
 import { supabaseAdmin as supabase } from './lib/supabase'
 import { registerLicenseHandlers } from './ipc/licenca'
 import { registerProdutoHandlers } from './ipc/produtos'
@@ -21,7 +22,7 @@ const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged
 
 // Deve ser chamado ANTES do app.whenReady()
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'local-image', privileges: { secure: true, standard: true, supportFetchAPI: true } },
+  { scheme: 'local-image', privileges: { secure: true, standard: true } },
 ])
 
 let mainWindow: BrowserWindow | null = null
@@ -63,17 +64,18 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
-  // Protocolo para servir imagens locais sem restrições de CSP/origem
-  protocol.handle('local-image', (request) => {
-    // URL: local-image://C:/Users/.../foto.jpg
-    const filePath = decodeURIComponent(request.url.slice('local-image://'.length))
-    return net.fetch('file:///' + filePath.replace(/\\/g, '/'))
-  })
-
   const userDataPath = app.getPath('userData')
   const dbPath = path.join(userDataPath, 'depgest.db')
 
-  initDatabase(dbPath)
+  try {
+    await initDatabase(dbPath)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    dialog.showErrorBox('Não foi possível abrir o banco do DepGest', reason)
+    app.quit()
+    return
+  }
+  protocol.handle('local-image', servirFotoProduto)
   startLocalServer()
 
   registerLicenseHandlers()

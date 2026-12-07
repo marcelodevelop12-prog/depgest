@@ -8,7 +8,7 @@ const CARENCIA_DIAS = 3
 
 // Avalia a carência offline quando não foi possível validar online.
 function avaliarCarencia(lic: any) {
-  const ref = lic?.ultima_validacao || lic?.data_ativacao
+  const ref = lic?.ativa && (lic.ultima_validacao || lic.data_ativacao)
   const refMs = ref ? Date.parse(ref) : NaN
   if (!isNaN(refMs)) {
     const dias = (Date.now() - refMs) / 86400000
@@ -63,8 +63,8 @@ export function registerLicenseHandlers() {
       const db = getDb()
       db.prepare(`
         INSERT OR REPLACE INTO licenca
-        (id, chave, machine_id, nome_titular, cnpj, ativa, data_ativacao, data_expiracao, supabase_loja_id)
-        VALUES (1, ?, ?, ?, ?, 1, ?, ?, ?)
+        (id, chave, machine_id, nome_titular, cnpj, ativa, data_ativacao, data_expiracao, supabase_loja_id, ultima_validacao)
+        VALUES (1, ?, ?, ?, ?, 1, ?, ?, ?, ?)
       `).run(
         chaveFormatada,
         machineId,
@@ -72,7 +72,8 @@ export function registerLicenseHandlers() {
         data.cnpj || '',
         data.data_ativacao || new Date().toISOString(),
         data.data_expiracao || null,
-        data.lojas?.[0]?.id || null
+        data.lojas?.[0]?.id || null,
+        new Date().toISOString()
       )
 
       return { ok: true, licenca: data }
@@ -89,6 +90,9 @@ export function registerLicenseHandlers() {
     if (!lic || !lic.chave) return { liberado: false, motivo: 'Nenhuma licença ativa.' }
 
     const machineId = getMachineId()
+    if (lic.machine_id && lic.machine_id !== machineId) {
+      return { liberado: false, motivo: 'Valide a chave novamente neste computador.' }
+    }
 
     try {
       const { data, error } = await supabaseAnon.functions.invoke('validar-licenca', {
@@ -99,7 +103,8 @@ export function registerLicenseHandlers() {
       const status = (data as any)?.status
 
       if (status === 'bloqueada' || status === 'maquina_invalida') {
-        db.prepare('UPDATE licenca SET ativa = 0 WHERE id = ?').run(lic.id)
+        db.prepare('UPDATE licenca SET ativa = 0 WHERE id = ? AND chave = ? AND machine_id = ?')
+          .run(lic.id, lic.chave, lic.machine_id)
         return {
           liberado: false,
           bloqueada: true,
@@ -108,8 +113,11 @@ export function registerLicenseHandlers() {
       }
 
       if (status === 'ok') {
-        db.prepare('UPDATE licenca SET ultima_validacao = ? WHERE id = ?').run(new Date().toISOString(), lic.id)
-        return { liberado: true }
+        const atualizada = db.prepare('UPDATE licenca SET ativa = 1, ultima_validacao = ? WHERE id = ? AND chave = ? AND machine_id = ?')
+          .run(new Date().toISOString(), lic.id, lic.chave, lic.machine_id)
+        return atualizada.changes === 1
+          ? { liberado: true }
+          : { liberado: false, motivo: 'A licença mudou durante a consulta. Valide a chave novamente.' }
       }
 
       // Resposta indeterminada (ex.: erro temporário do servidor) → aplica carência.

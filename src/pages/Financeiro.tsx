@@ -1,66 +1,74 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
 import { Plus, X, Check, AlertCircle, TrendingUp, TrendingDown, BarChart3, DollarSign } from 'lucide-react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import toast from 'react-hot-toast'
-import { formatCurrency, formatDate } from '../lib/utils'
+import { dataLocal, formatCurrency, formatDate } from '../lib/utils'
+import MovimentacoesCaixa from '../components/MovimentacoesCaixa'
 
 type Aba = 'pagar' | 'receber' | 'fluxo' | 'dre'
-
-const hojeStr = new Date().toISOString().split('T')[0]
-const inicioMes = hojeStr.slice(0, 8) + '01'
 
 export default function Financeiro() {
   const [aba, setAba] = useState<Aba>('pagar')
   const [contas, setContas] = useState<any[]>([])
   const [fluxo, setFluxo] = useState<any>(null)
   const [dre, setDre] = useState<any>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [showModal, setShowModal] = useState(false)
   const [showPagar, setShowPagar] = useState<any>(null)
-  const [periodo, setPeriodo] = useState({ inicio: inicioMes, fim: hojeStr })
+  const [periodo, setPeriodo] = useState(() => {
+    const hoje = dataLocal()
+    return { inicio: hoje.slice(0, 8) + '01', fim: hoje }
+  })
+  const [revisaoContas, setRevisaoContas] = useState(0)
 
-  useEffect(() => {
-    if (aba === 'pagar' || aba === 'receber') loadContas()
-    if (aba === 'fluxo') loadFluxo()
-    if (aba === 'dre') loadDre()
-  }, [aba, periodo])
-
-  async function loadContas() {
+  useLayoutEffect(() => {
+    let atual = true
+    const financeiro = window.api?.financeiro
     setLoading(true)
-    if (!window.api) { setContas(mockContas.filter(c => c.tipo === aba)); setLoading(false); return }
-    const result = await window.api.financeiro.listContas({ tipo: aba })
-    setContas(result)
-    setLoading(false)
-  }
 
-  async function loadFluxo() {
-    setLoading(true)
-    if (!window.api) { setFluxo(mockFluxo); setLoading(false); return }
-    const result = await window.api.financeiro.getFluxo(periodo)
-    setFluxo(result)
-    setLoading(false)
-  }
+    async function carregar() {
+      try {
+        if (aba === 'fluxo') {
+          const dados = financeiro ? await financeiro.getFluxo(periodo) : mockFluxo
+          if (atual) setFluxo(dados)
+        } else if (aba === 'dre') {
+          const dados = financeiro ? await financeiro.getDre(periodo) : mockDre
+          if (atual) setDre(dados)
+        } else {
+          const dados = financeiro ? await financeiro.listContas({ tipo: aba }) : mockContas.filter(c => c.tipo === aba)
+          if (atual) setContas(dados)
+        }
+      } catch {
+        if (!atual) return
+        if (aba === 'fluxo') setFluxo(null)
+        else if (aba === 'dre') setDre(null)
+        else setContas([])
+        toast.error('Não foi possível carregar os dados financeiros.')
+      } finally {
+        if (atual) setLoading(false)
+      }
+    }
 
-  async function loadDre() {
-    setLoading(true)
-    if (!window.api) { setDre(mockDre); setLoading(false); return }
-    const result = await window.api.financeiro.getDre(periodo)
-    setDre(result)
-    setLoading(false)
-  }
+    void carregar()
+    return () => { atual = false }
+  }, [aba, periodo, revisaoContas])
 
   async function pagarConta(id: number) {
-    if (!window.api) { toast.success('Conta paga (mock)'); loadContas(); return }
-    await window.api.financeiro.pagarConta(id, { data_pagamento: hojeStr, valor_pago: showPagar.valor })
+    if (!window.api) {
+      toast.success('Conta paga (mock)')
+      setRevisaoContas(revisao => revisao + 1)
+      return
+    }
+    await window.api.financeiro.pagarConta(id, { data_pagamento: dataLocal(), valor_pago: showPagar.valor })
     toast.success('Conta marcada como paga!')
     setShowPagar(null)
-    loadContas()
+    setRevisaoContas(revisao => revisao + 1)
   }
 
   const contasPendentes = contas.filter(c => !c.pago)
   const contasPagas = contas.filter(c => c.pago)
   const totalPendente = contasPendentes.reduce((s, c) => s + c.valor, 0)
-  const hoje = new Date().toISOString().split('T')[0]
+  const hoje = dataLocal()
   const vencendoHoje = contasPendentes.filter(c => c.vencimento === hoje)
 
   return (
@@ -117,8 +125,10 @@ export default function Financeiro() {
           </div>
         )}
 
+        {loading && <p className="py-6 text-center text-sm text-gray-400">Carregando...</p>}
+
         {/* Contas a Pagar / Receber */}
-        {(aba === 'pagar' || aba === 'receber') && (
+        {!loading && (aba === 'pagar' || aba === 'receber') && (
           <div className="space-y-4">
             {/* Resumo */}
             <div className="grid grid-cols-3 gap-4">
@@ -196,7 +206,7 @@ export default function Financeiro() {
               </div>
             )}
 
-            {contas.length === 0 && !loading && (
+            {contas.length === 0 && (
               <div className="py-16 text-center text-sm" style={{ color: 'var(--text-secondary)' }}>
                 Nenhuma conta cadastrada
               </div>
@@ -205,11 +215,11 @@ export default function Financeiro() {
         )}
 
         {/* Fluxo de Caixa */}
-        {aba === 'fluxo' && fluxo && (
+        {!loading && aba === 'fluxo' && fluxo && (
           <div className="space-y-4">
             <div className="rounded-xl p-5" style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
               <h3 className="font-semibold mb-4">Entradas vs Saídas por Dia</h3>
-              {(fluxo.entradas?.length || 0) > 0 ? (
+              {(fluxo.entradas?.length || fluxo.saidas?.length || 0) > 0 ? (
                 <ResponsiveContainer width="100%" height={250}>
                   <BarChart data={buildFluxoData(fluxo)}>
                     <XAxis dataKey="data" tick={{ fontSize: 11, fill: '#888' }} axisLine={false} tickLine={false} />
@@ -232,8 +242,15 @@ export default function Financeiro() {
           </div>
         )}
 
+        {!loading && aba === 'fluxo' && fluxo && (
+          <section className="rounded-xl p-5 mt-4" style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
+            <h3 className="font-semibold mb-4">Movimentações por venda</h3>
+            <MovimentacoesCaixa key={`${periodo.inicio}/${periodo.fim}`} movimentos={fluxo.movimentacoes ?? []} />
+          </section>
+        )}
+
         {/* DRE */}
-        {aba === 'dre' && dre && (
+        {!loading && aba === 'dre' && dre && (
           <div className="max-w-xl space-y-3">
             <h3 className="font-semibold text-lg">Demonstrativo de Resultado</h3>
             <p className="text-xs mb-4" style={{ color: 'var(--text-secondary)' }}>
@@ -259,7 +276,7 @@ export default function Financeiro() {
 
       {/* Modal Nova Conta */}
       {showModal && (
-        <NovaContaModal tipo={aba === 'receber' ? 'receber' : 'pagar'} onClose={() => setShowModal(false)} onSave={() => { setShowModal(false); loadContas() }} />
+        <NovaContaModal tipo={aba === 'receber' ? 'receber' : 'pagar'} onClose={() => setShowModal(false)} onSave={() => { setShowModal(false); setRevisaoContas(revisao => revisao + 1) }} />
       )}
 
       {/* Modal Pagar */}
@@ -363,7 +380,7 @@ function buildFluxoData(fluxo: any) {
 }
 
 const mockContas = [
-  { id: 1, tipo: 'pagar', descricao: 'Aluguel Depósito', valor: 2500, vencimento: new Date().toISOString().split('T')[0], pago: false, categoria: 'Aluguel' },
+  { id: 1, tipo: 'pagar', descricao: 'Aluguel Depósito', valor: 2500, vencimento: dataLocal(), pago: false, categoria: 'Aluguel' },
   { id: 2, tipo: 'pagar', descricao: 'Energia Elétrica', valor: 380, vencimento: '2026-05-20', pago: false, categoria: 'Utilities' },
   { id: 3, tipo: 'pagar', descricao: 'Ambev — Fatura', valor: 8400, vencimento: '2026-05-25', pago: false, fornecedor_nome: 'Ambev Distribuidora' },
   { id: 4, tipo: 'pagar', descricao: 'Internet', valor: 150, vencimento: '2026-04-30', pago: true, data_pagamento: '2026-04-28', valor_pago: 150, categoria: 'Utilities' },

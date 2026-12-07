@@ -155,6 +155,13 @@ export default function Cardapio() {
       if (window.api) {
         const result = await window.api.cardapio.updateProdutos(Array.from(selecionados))
         if (!result?.ok) throw new Error(result?.erro || 'Falha na sincronização')
+        if (result.fotos) setFotosUrl(prev => ({ ...prev, ...result.fotos }))
+        const falhas = result.falhas_fotos ?? []
+        if (falhas.length > 0) {
+          const primeira = falhas[0]
+          toast.error(`${result.synced ?? 0} produto(s) sincronizado(s). ${falhas.length} foto(s) pendente(s). ${primeira.nome}: ${primeira.erro}`)
+          return
+        }
       }
       toast.success(`${selecionados.size} produto(s) sincronizados com categorias e preços!`)
     } catch (e: any) {
@@ -187,7 +194,12 @@ export default function Cardapio() {
   function handleProdutoFotoSelect(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
-    setEditFotoPath((file as any).path || '')
+    const filePath = (file as File & { path?: string }).path
+    if (window.api && !filePath) {
+      toast.error('Não foi possível ler o arquivo selecionado.')
+      return
+    }
+    setEditFotoPath(filePath || '')
     const reader = new FileReader()
     reader.onload = ev => setEditFotoPreview(ev.target?.result as string)
     reader.readAsDataURL(file)
@@ -207,8 +219,13 @@ export default function Cardapio() {
       if (editFotoPath && window.api) {
         const r = await window.api.cardapio.uploadFoto(String(editProduto.id), editFotoPath)
         if (!r?.ok) throw new Error(r?.erro || 'Erro ao enviar foto')
-        if (r.foto_url) setFotosUrl(prev => ({ ...prev, [editProduto.id]: r.foto_url as string }))
-        toast.success('Foto enviada para o cardápio online!')
+        const fotoUrl = r.foto_url
+        if (fotoUrl) {
+          setFotosUrl(prev => ({ ...prev, [editProduto.id]: fotoUrl }))
+          toast.success('Foto enviada para o cardápio online!')
+        } else {
+          toast.success('Foto salva. Ela será enviada ao sincronizar o produto.')
+        }
       }
 
       toast.success('Produto atualizado!')

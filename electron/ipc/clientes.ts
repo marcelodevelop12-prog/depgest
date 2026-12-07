@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron'
 import { getDb } from '../database'
+import { dataLocal } from '../lib/datas'
 
 export function registerClienteHandlers() {
   ipcMain.handle('clientes:list', (_, filters: any = {}) => {
@@ -11,9 +12,16 @@ export function registerClienteHandlers() {
       FROM clientes c WHERE 1=1`
     const params: any[] = []
 
-    if (filters.busca) {
-      sql += ' AND (nome LIKE ? OR cpf LIKE ? OR telefone LIKE ?)'
-      params.push(`%${filters.busca}%`, `%${filters.busca}%`, `%${filters.busca}%`)
+    const busca = typeof filters.busca === 'string' ? filters.busca.trim() : ''
+    if (busca) {
+      const digitos = /^[\d\s().+/-]+$/.test(busca) ? busca.replace(/\D/g, '') : ''
+      sql += " AND (nome LIKE ? ESCAPE '!'"
+      params.push(`%${busca.replace(/[!%_]/g, '!$&')}%`)
+      if (digitos) {
+        sql += ' OR somente_digitos(cpf) LIKE ? OR somente_digitos(telefone) LIKE ?'
+        params.push(`%${digitos}%`, `%${digitos}%`)
+      }
+      sql += ')'
     }
     if (filters.com_fiado) {
       sql += ' AND saldo_fiado > 0'
@@ -97,7 +105,8 @@ export function registerClienteHandlers() {
     if (movs.length === 0) throw new Error('Não há movimentações para fechar')
 
     const totalDebitos = movs.filter(m => m.tipo === 'debito').reduce((s, m) => s + m.valor, 0)
-    const totalCreditos = movs.filter(m => m.tipo === 'credito').reduce((s, m) => s + m.valor, 0)
+    const totalRecebido = movs.filter(m => m.tipo === 'credito' && m.referencia_pedido_id == null)
+      .reduce((s, m) => s + m.valor, 0)
     const saldoInicial = movs[0].saldo_anterior ?? 0
     const saldoFinal = movs[movs.length - 1].saldo_posterior ?? 0
 
@@ -106,7 +115,7 @@ export function registerClienteHandlers() {
     const numero = (ultimo?.n || 0) + 1
 
     // Fechar = o cliente acertou a conta. O total recebido inclui o acerto final (saldo que faltava).
-    const creditosTotais = totalCreditos + (saldoFinal > 0 ? saldoFinal : 0)
+    const creditosTotais = totalRecebido + (saldoFinal > 0 ? saldoFinal : 0)
 
     const tx = db.transaction(() => {
       // Se ainda havia saldo devedor, registra o acerto final que quita a conta
@@ -130,13 +139,14 @@ export function registerClienteHandlers() {
 
       // lança no financeiro o total recebido neste ciclo (receita já paga)
       if (creditosTotais > 0) {
+        const hoje = dataLocal()
         db.prepare(`
           INSERT INTO financeiro_contas
             (tipo, descricao, valor, vencimento, pago, data_pagamento, valor_pago, categoria, cliente_id, observacoes)
-          VALUES ('receber', ?, ?, date('now'), 1, date('now'), ?, 'Fiado', ?, ?)
+          VALUES ('receber', ?, ?, ?, 1, ?, ?, 'Fiado', ?, ?)
         `).run(
           `Fechamento fiado #${numero} - ${cliente?.nome || 'Cliente'}`,
-          creditosTotais, creditosTotais, clienteId, `Ciclo ${numero} (compras ${totalDebitos.toFixed(2)})`
+          creditosTotais, hoje, hoje, creditosTotais, clienteId, `Ciclo ${numero} (compras ${totalDebitos.toFixed(2)})`
         )
       }
 
@@ -181,22 +191,44 @@ export function registerClienteHandlers() {
     return { saldo: saldoPosterior }
   })
 
-  ipcMain.handle('clientes:pagar-fiado', (_, data: any) => {
+  ipcMain.handle('clientes:pagar-fiado', (_, data: { cliente_id: number; valor: number; pagamento_id: string }) => {
     const db = getDb()
-    const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(data.cliente_id) as any
-    const saldoAnterior = cliente?.saldo_fiado || 0
-    const saldoPosterior = Math.max(0, saldoAnterior - data.valor)
+    const { cliente_id, pagamento_id, valor } = data
+    if (typeof pagamento_id !== 'string' || !pagamento_id.trim() || pagamento_id.length > 64) {
+      throw new Error('Identificador do pagamento inválido.')
+    }
+    const centavos = Math.round(valor * 100)
+    if (!Number.isFinite(valor) || !Number.isSafeInteger(centavos) || centavos <= 0 ||
+        Math.abs(valor - centavos / 100) > 1e-9) {
+      throw new Error('Informe um valor positivo com até duas casas decimais.')
+    }
 
     const tx = db.transaction(() => {
-      db.prepare(`
-        INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao)
-        VALUES (?, 'credito', ?, ?, ?, ?)
-      `).run(data.cliente_id, data.valor, saldoAnterior, saldoPosterior, data.descricao || 'Pagamento fiado')
+      const anterior = db.prepare('SELECT cliente_id, valor, saldo_posterior FROM fiado_movimentacoes WHERE pagamento_id = ?')
+        .get(pagamento_id) as { cliente_id: number; valor: number; saldo_posterior: number } | undefined
+      if (anterior) {
+        if (anterior.cliente_id !== cliente_id || anterior.valor !== centavos / 100) {
+          throw new Error('Este pagamento já foi registrado com outros dados.')
+        }
+        return { saldo: anterior.saldo_posterior }
+      }
 
-      db.prepare('UPDATE clientes SET saldo_fiado = ? WHERE id = ?').run(saldoPosterior, data.cliente_id)
+      const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?')
+        .get(cliente_id) as { saldo_fiado: number } | undefined
+      if (!cliente) throw new Error('Cliente não encontrado.')
+      const saldoAnterior = Math.round(cliente.saldo_fiado * 100)
+      if (centavos > saldoAnterior) throw new Error('O valor excede o saldo em aberto.')
+      const saldoPosterior = (saldoAnterior - centavos) / 100
+
+      db.prepare(`
+        INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, pagamento_id)
+        VALUES (?, 'credito', ?, ?, ?, 'Pagamento fiado', ?)
+      `).run(cliente_id, centavos / 100, saldoAnterior / 100, saldoPosterior, pagamento_id)
+
+      db.prepare('UPDATE clientes SET saldo_fiado = ? WHERE id = ?').run(saldoPosterior, cliente_id)
+      return { saldo: saldoPosterior }
     })
-    tx()
-    return { saldo: saldoPosterior }
+    return tx.immediate()
   })
 
   ipcMain.handle('clientes:extrato', (_, clienteId: number, periodo: any = {}) => {

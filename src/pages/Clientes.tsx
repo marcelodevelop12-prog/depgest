@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Search, Plus, X, MessageCircle, ChevronRight, ChevronLeft, CreditCard, ArrowUpCircle, ArrowDownCircle, Archive, BookCheck } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { formatCurrency, formatDate, formatDateTime, whatsappUrl } from '../lib/utils'
@@ -62,6 +62,9 @@ export default function Clientes() {
   const [pagamentoModal, setPagamentoModal] = useState(false)
   const [debitoModal, setDebitoModal] = useState(false)
   const [pagValor, setPagValor] = useState('')
+  const [pagando, setPagando] = useState(false)
+  const pagamentoEmCurso = useRef(false)
+  const tentativaPagamento = useRef<{ id: string; valor: number } | null>(null)
   const [debDescricao, setDebDescricao] = useState('')
   const [debValor, setDebValor] = useState('')
   const [ciclos, setCiclos] = useState<any[]>([])
@@ -150,8 +153,17 @@ export default function Clientes() {
   }
 
   async function registrarPagamento() {
-    const v = parseFloat(pagValor.replace(',', '.'))
-    if (!v || v <= 0) { toast.error('Valor inválido'); return }
+    if (pagamentoEmCurso.current || !fiadoPanel) return
+    const valor = pagValor.trim()
+    const v = Number(valor.replace(',', '.'))
+    if (!/^\d+(?:[.,]\d{1,2})?$/.test(valor) || !Number.isFinite(v) || v <= 0) {
+      toast.error('Informe um valor positivo com até duas casas decimais.')
+      return
+    }
+    if (Math.round(v * 100) > Math.round(fiadoPanel.saldo_fiado * 100)) {
+      toast.error('O valor excede o saldo em aberto.')
+      return
+    }
     if (!window.api) {
       setClientes(prev => prev.map(c => c.id === fiadoPanel!.id ? { ...c, saldo_fiado: Math.max(0, c.saldo_fiado - v) } : c))
       setFiadoPanel(p => p ? { ...p, saldo_fiado: Math.max(0, p.saldo_fiado - v) } : p)
@@ -160,12 +172,26 @@ export default function Clientes() {
       setPagamentoModal(false)
       return
     }
+    pagamentoEmCurso.current = true
+    setPagando(true)
     try {
-      await window.api.clientes.pagarFiado({ cliente_id: fiadoPanel!.id, valor: v })
+      if (tentativaPagamento.current?.valor !== v) {
+        tentativaPagamento.current = { id: crypto.randomUUID(), valor: v }
+      }
+      await window.api.clientes.pagarFiado({
+        cliente_id: fiadoPanel.id, valor: v, pagamento_id: tentativaPagamento.current.id,
+      })
       toast.success('Pagamento registrado')
       setPagamentoModal(false)
-      openFiado(fiadoPanel!)
-    } catch { toast.error('Erro ao registrar pagamento') }
+      openFiado(fiadoPanel)
+    } catch (error) {
+      toast.error(error instanceof Error
+        ? error.message.replace(/^Error invoking remote method '[^']+': Error: /, '')
+        : 'Erro ao registrar pagamento')
+    } finally {
+      pagamentoEmCurso.current = false
+      setPagando(false)
+    }
   }
 
   async function lancarDebito() {
@@ -193,11 +219,10 @@ export default function Clientes() {
     window.open(whatsappUrl(c.telefone, msg), '_blank')
   }
 
-  const filtered = clientes.filter(c =>
-    c.nome.toLowerCase().includes(search.toLowerCase()) ||
-    c.cpf?.includes(search) ||
-    c.telefone?.includes(search)
-  )
+  const termo = search.trim().toLowerCase()
+  const digitos = /^[\d\s().+/-]+$/.test(termo) ? termo.replace(/\D/g, '') : ''
+  const filtered = clientes.filter(c => c.nome.toLowerCase().includes(termo) ||
+    (digitos && (c.cpf?.replace(/\D/g, '').includes(digitos) || c.telefone?.replace(/\D/g, '').includes(digitos))))
 
   return (
     <div className="flex flex-col h-full">
@@ -276,7 +301,7 @@ export default function Clientes() {
               </div>
               ) })()}
               <div className="flex gap-2">
-                <button onClick={() => { setPagValor(''); setPagamentoModal(true) }} className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium" style={{ background: '#22C55E22', color: '#22C55E', border: '1px solid #22C55E44' }}>
+                <button onClick={() => { tentativaPagamento.current = null; setPagValor(''); setPagamentoModal(true) }} className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium" style={{ background: '#22C55E22', color: '#22C55E', border: '1px solid #22C55E44' }}>
                   <ArrowDownCircle className="w-4 h-4" /> Receber Pagamento
                 </button>
                 <button onClick={() => { setDebValor(''); setDebDescricao(''); setDebitoModal(true) }} className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium" style={{ background: '#EF444422', color: '#EF4444', border: '1px solid #EF444444' }}>
@@ -416,18 +441,18 @@ export default function Clientes() {
           <div className="w-80 rounded-xl shadow-2xl" style={{ background: 'var(--card)' }}>
             <div className="flex items-center justify-between p-4 border-b" style={{ borderColor: 'var(--border)' }}>
               <h2 className="font-bold" style={{ color: 'var(--text-primary)' }}>Registrar Pagamento</h2>
-              <button onClick={() => setPagamentoModal(false)}><X className="w-5 h-5" style={{ color: 'var(--text-secondary)' }} /></button>
+              <button disabled={pagando} onClick={() => setPagamentoModal(false)}><X className="w-5 h-5" style={{ color: 'var(--text-secondary)' }} /></button>
             </div>
             <div className="p-4 space-y-3">
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Saldo atual: <strong style={{ color: '#EF4444' }}>{formatCurrency(fiadoPanel?.saldo_fiado || 0)}</strong></p>
               <div>
                 <label className="block text-xs font-medium mb-1" style={{ color: 'var(--text-secondary)' }}>Valor recebido (R$)</label>
                 <input className="w-full px-3 py-2 rounded-lg text-sm outline-none" style={{ background: 'var(--bg)', border: '1px solid var(--border)', color: 'var(--text-primary)' }}
-                  placeholder="0,00" value={pagValor} onChange={e => setPagValor(e.target.value)} />
+                  disabled={pagando} placeholder="0,00" value={pagValor} onChange={e => setPagValor(e.target.value)} />
               </div>
               <div className="flex gap-2">
-                <button onClick={() => setPagamentoModal(false)} className="flex-1 px-3 py-2 rounded-lg text-sm" style={{ color: 'var(--text-secondary)', border: '1px solid var(--border)' }}>Cancelar</button>
-                <button onClick={registrarPagamento} className="flex-1 px-3 py-2 rounded-lg text-sm font-medium text-white" style={{ background: '#22C55E' }}>Confirmar</button>
+                <button disabled={pagando} onClick={() => setPagamentoModal(false)} className="flex-1 px-3 py-2 rounded-lg text-sm" style={{ color: 'var(--text-secondary)', border: '1px solid var(--border)' }}>Cancelar</button>
+                <button disabled={pagando} onClick={registrarPagamento} className="flex-1 px-3 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-50" style={{ background: '#22C55E' }}>{pagando ? 'Registrando...' : 'Confirmar'}</button>
               </div>
             </div>
           </div>

@@ -1,5 +1,7 @@
 import { type ClassValue, clsx } from 'clsx'
 import { twMerge } from 'tailwind-merge'
+import { interpretarData } from '../../electron/lib/datas'
+export { dataLocal } from '../../electron/lib/datas'
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs))
@@ -10,16 +12,24 @@ export function formatCurrency(value: number | null | undefined): string {
   return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(n)
 }
 
+export function formaPagamentoLabel(forma?: string | null): string {
+  const labels: Record<string, string> = {
+    dinheiro: 'Dinheiro', pix: 'Pix', debito: 'Débito', credito: 'Crédito',
+    fiado: 'Fiado', misto: 'Misto', racha: 'Racha',
+  }
+  return forma ? labels[forma] ?? forma : '—'
+}
+
 export function formatDate(date: string | Date | null | undefined): string {
   if (!date) return '—'
-  const d = new Date(date)
+  const d = interpretarData(date)
   if (isNaN(d.getTime())) return '—'
   return new Intl.DateTimeFormat('pt-BR').format(d)
 }
 
 export function formatDateTime(date: string | Date | null | undefined): string {
   if (!date) return '—'
-  const d = new Date(date)
+  const d = interpretarData(date)
   if (isNaN(d.getTime())) return '—'
   return new Intl.DateTimeFormat('pt-BR', {
     day: '2-digit', month: '2-digit', year: 'numeric',

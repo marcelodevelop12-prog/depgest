@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron'
 import { getDb } from '../database'
+import { arredondarDinheiro } from '../lib/valores'
 
 export function registerCaixaHandlers() {
   ipcMain.handle('caixa:get-sessao-ativa', () => {
@@ -92,7 +93,9 @@ export function registerCaixaHandlers() {
     `).get(sessao.id) as any
 
     const outrasSaidas = db.prepare(`
-      SELECT SUM(valor) as total FROM caixa_movimentacoes
+      SELECT SUM(valor) as total,
+             SUM(CASE WHEN forma_pagamento = 'dinheiro' OR forma_pagamento IS NULL THEN valor ELSE 0 END) as dinheiro
+      FROM caixa_movimentacoes
       WHERE sessao_id = ? AND tipo = 'saida'
     `).get(sessao.id) as any
 
@@ -118,6 +121,7 @@ export function registerCaixaHandlers() {
       total_suprimentos: totalSuprimentos,
       total_saidas: totalSangrias + totalOutrasSaidas,
       saldo_esperado: sessao.valor_inicial + totalEntradas + totalSuprimentos - totalSangrias - totalOutrasSaidas,
+      saldo_gaveta: arredondarDinheiro(sessao.valor_inicial + porForma.dinheiro + totalSuprimentos - totalSangrias - (outrasSaidas?.dinheiro || 0)),
     }
   })
 
@@ -139,6 +143,11 @@ export function registerCaixaHandlers() {
       id = sessao?.id
     }
     if (!id) return []
-    return db.prepare('SELECT * FROM caixa_movimentacoes WHERE sessao_id = ? ORDER BY created_at DESC, id DESC').all(id)
+    return db.prepare(`
+      SELECT cm.*, p.id as pedido_id, p.numero as pedido_numero, p.forma_pagamento as forma_pedido
+      FROM caixa_movimentacoes cm
+      LEFT JOIN pedidos p ON p.id = cm.referencia_pedido_id
+      WHERE cm.sessao_id = ? ORDER BY cm.created_at DESC, cm.id DESC
+    `).all(id)
   })
 }

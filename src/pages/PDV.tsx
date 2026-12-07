@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { Search, X, Plus, Minus, Trash2, User, ShoppingCart, CreditCard, Banknote, Smartphone, ChevronRight, Printer, MessageCircle, Percent, Tag } from 'lucide-react'
+import { Search, X, Plus, Minus, Trash2, User, ShoppingCart, CreditCard, Banknote, Smartphone, ChevronRight, Printer, MessageCircle, Percent, Tag, ImageOff } from 'lucide-react'
 import { usePdvStore } from '../store/pdv'
+import { arredondarDinheiro } from '../../electron/lib/valores'
+import { dividirCentavos, MEIOS_RACHA, validarRacha, type MeioRacha, type ParteRacha } from '../../electron/lib/racha'
 import { useAppStore } from '../store/app'
-import { formatCurrency, whatsappUrl, gerarLinkRastreio } from '../lib/utils'
+import { formatCurrency, formaPagamentoLabel, whatsappUrl, gerarLinkRastreio } from '../lib/utils'
 import toast from 'react-hot-toast'
 import QRCode from 'qrcode'
 
-type FormaPagamento = 'dinheiro' | 'pix' | 'debito' | 'credito' | 'fiado' | 'misto'
+type FormaPagamento = MeioRacha | 'fiado' | 'racha'
 
 export default function PDV() {
   const store = usePdvStore()
@@ -220,12 +222,7 @@ export default function PDV() {
                   onClick={() => adicionarProduto(p)}
                   className="text-left p-4 rounded-xl transition-all hover:scale-[1.01] active:scale-[0.99]"
                   style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
-                  {p.foto_path && (
-                    <div className="w-full h-24 rounded-lg mb-3 overflow-hidden">
-                      <img src={`file://${p.foto_path}`} alt={p.nome}
-                        className="w-full h-full object-cover" />
-                    </div>
-                  )}
+                  {p.foto_path && <FotoProduto key={`${p.foto_path}:${p.updated_at}`} id={p.id} nome={p.nome} />}
                   <div className="font-medium text-sm truncate">{p.nome}</div>
                   {p.marca && <div className="text-xs mt-0.5 truncate" style={{ color: 'var(--text-secondary)' }}>{p.marca}</div>}
                   <div className="text-sm font-bold mt-2" style={{ color: '#F5A623' }}>
@@ -457,6 +454,7 @@ export default function PDV() {
       {showPagamento && (
         <PagamentoModal
           total={store.total()}
+          subtotal={store.subtotal()}
           cliente={store.cliente}
           onSetCliente={store.setCliente}
           itens={store.itens}
@@ -477,12 +475,130 @@ export default function PDV() {
   )
 }
 
+function FotoProduto({ id, nome }: { id: number; nome: string }) {
+  const [falhou, setFalhou] = useState(false)
+
+  return (
+    <div className="w-full h-24 rounded-lg mb-3 overflow-hidden">
+      {falhou ? (
+        <div className="grid h-full place-items-center" style={{ background: 'var(--bg)', color: 'var(--text-secondary)' }}
+          title="Foto indisponível">
+          <ImageOff size={22} aria-hidden="true" />
+        </div>
+      ) : (
+        <img src={`local-image://produto/${id}`} alt={nome} loading="lazy" onError={() => setFalhou(true)}
+          className="w-full h-full object-cover" />
+      )}
+    </div>
+  )
+}
+
 // Modal de Pagamento
-function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, observacao, onSetObservacao, onClose, onSuccess }: any) {
+interface ParteEditavel {
+  id: number
+  meio: MeioRacha
+  valor: string
+  recebido: string
+}
+
+function lerCentavos(valor: string) {
+  const texto = valor.trim()
+  if (!/^\d+(?:[,.]\d{1,2})?$/.test(texto)) return 0
+  const [reais, centavos = ''] = texto.split(/[,.]/)
+  return Number(reais) * 100 + Number(centavos.padEnd(2, '0'))
+}
+
+function partesIguais(totalCentavos: number, partes: ParteEditavel[]): ParteEditavel[] {
+  const valores = dividirCentavos(totalCentavos, partes.length)
+  return partes.map((parte, indice) => ({
+    ...parte,
+    valor: valores.length ? (valores[indice] / 100).toFixed(2).replace('.', ',') : '',
+    recebido: '',
+  }))
+}
+
+function EditorRacha({ partes, total, erro, onChange }: {
+  partes: ParteEditavel[]
+  total: number
+  erro: string
+  onChange: (partes: ParteEditavel[]) => void
+}) {
+  const proximoId = useRef(Math.max(...partes.map(parte => parte.id)) + 1)
+  const soma = partes.reduce((acumulado, parte) => acumulado + lerCentavos(parte.valor), 0)
+  const campo = 'w-full min-w-0 rounded-lg px-2 py-2 text-sm border'
+  const estilo = { background: 'var(--bg)', borderColor: 'var(--border)' }
+
+  function atualizar(id: number, dados: Partial<ParteEditavel>) {
+    onChange(partes.map(parte => parte.id === id ? { ...parte, ...dados } : parte))
+  }
+
+  return (
+    <section className="space-y-3" aria-label="Divisão da conta">
+      <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>Confirme a venda depois de receber todas as partes.</p>
+      <div className="flex flex-wrap gap-2">
+        <button className="text-xs border rounded-lg px-3 py-2 disabled:opacity-50" style={estilo}
+          disabled={partes.length > total} onClick={() => onChange(partesIguais(total, partes))}>Dividir igualmente</button>
+        <button className="text-xs border rounded-lg px-3 py-2 disabled:opacity-50" style={estilo}
+          disabled={partes.length >= total}
+          onClick={() => onChange([...partes, { id: proximoId.current++, meio: 'pix', valor: '', recebido: '' }])}>
+          + Adicionar parte
+        </button>
+      </div>
+      <div className="max-h-60 overflow-y-auto space-y-2">
+        {partes.map((parte, indice) => {
+          const nome = `Parte ${indice + 1}`
+          const troco = parte.recebido.trim() ? lerCentavos(parte.recebido) - lerCentavos(parte.valor) : 0
+          return (
+            <div key={parte.id} className="rounded-xl border p-2 space-y-2" style={{ borderColor: 'var(--border)' }}>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">{nome}</span>
+                <button aria-label={`Remover ${nome.toLowerCase()}`} disabled={partes.length <= 2}
+                  onClick={() => onChange(partes.filter(item => item.id !== parte.id))}
+                  className="p-1 disabled:opacity-30"><X size={14} /></button>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="text-xs">Forma de pagamento
+                  <select aria-label={`Forma de pagamento da ${nome.toLowerCase()}`} className={campo} style={estilo}
+                    value={parte.meio} onChange={e => atualizar(parte.id, { meio: e.target.value as MeioRacha, recebido: '' })}>
+                    {MEIOS_RACHA.map(meio => <option key={meio} value={meio}>{formaPagamentoLabel(meio)}</option>)}
+                  </select>
+                </label>
+                <label className="text-xs">Valor da parte
+                  <input aria-label={`Valor da ${nome.toLowerCase()}`} className={campo} style={estilo}
+                    inputMode="decimal" value={parte.valor} onChange={e => atualizar(parte.id, { valor: e.target.value })} />
+                </label>
+              </div>
+              {parte.meio === 'dinheiro' && (
+                <label className="block text-xs">Recebido em dinheiro
+                  <input aria-label={`Recebido em dinheiro na ${nome.toLowerCase()}`} className={campo} style={estilo}
+                    inputMode="decimal" value={parte.recebido} placeholder={parte.valor || '0,00'}
+                    onChange={e => atualizar(parte.id, { recebido: e.target.value })} />
+                  {troco > 0 && <span className="text-emerald-400">Troco {formatCurrency(troco / 100)}</span>}
+                </label>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="flex justify-between text-sm" aria-live="polite">
+        <span>Distribuído <strong>{formatCurrency(soma / 100)}</strong></span>
+        {soma !== total && <span>{soma < total ? 'Falta' : 'Excedente'} {formatCurrency(Math.abs(total - soma) / 100)}</span>}
+      </div>
+      {erro && soma === total && <p className="text-xs text-red-400" role="status">{erro}</p>}
+    </section>
+  )
+}
+
+function PagamentoModal({ total, subtotal, cliente, onSetCliente, itens, descontoGlobal, observacao, onSetObservacao, onClose, onSuccess }: any) {
   const [forma, setForma] = useState<FormaPagamento>('dinheiro')
-  const [forma2, setForma2] = useState<FormaPagamento | ''>('')
   const [valorPago, setValorPago] = useState('')
-  const [valor2, setValor2] = useState('')
+  const totalCentavos = Math.round(total * 100)
+  const [partes, setPartes] = useState<ParteEditavel[]>(() => partesIguais(totalCentavos, [
+    { id: 0, meio: 'dinheiro', valor: '', recebido: '' },
+    { id: 1, meio: 'pix', valor: '', recebido: '' },
+  ]))
+  const confirmando = useRef(false)
+  const operacao = useRef<{ dados: string; id: string } | null>(null)
   const [loading, setLoading] = useState(false)
   const [qrCode, setQrCode] = useState('')
   // Seleção / cadastro de cliente para fiado (fluxo autossuficiente)
@@ -528,14 +644,33 @@ function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, o
   }
 
   const troco = forma === 'dinheiro' && valorPago
-    ? Math.max(0, parseFloat(valorPago) - total) : 0
+    ? Math.max(0, arredondarDinheiro(Number(valorPago) - total)) : 0
+  let pagamentos: ParteRacha[] | undefined
+  let erroRacha = ''
+  if (forma === 'racha') {
+    try {
+      pagamentos = validarRacha(partes.map(parte => {
+        const valorCentavos = lerCentavos(parte.valor)
+        return {
+          meio: parte.meio,
+          valor_centavos: valorCentavos,
+          recebido_centavos: parte.meio === 'dinheiro' && parte.recebido.trim()
+            ? lerCentavos(parte.recebido) : valorCentavos,
+        }
+      }), totalCentavos)
+    } catch (err) {
+      erroRacha = (err as Error).message
+    }
+  }
 
   async function finalizar() {
+    if (confirmando.current || erroRacha) return
     if (forma === 'fiado' && !cliente) {
       toast.error('Selecione um cliente para venda fiado')
       return
     }
 
+    confirmando.current = true
     setLoading(true)
     try {
       const pedidoData = {
@@ -544,14 +679,14 @@ function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, o
         cliente_telefone: cliente?.telefone || null,
         origem: 'balcao',
         forma_pagamento: forma,
-        forma_pagamento2: forma2 || null,
-        valor_pago: parseFloat(valorPago) || total,
-        valor_pago2: parseFloat(valor2) || null,
-        subtotal: total / (1 - descontoGlobal / 100),
+        valor_pago: forma === 'dinheiro' && valorPago.trim() ? Number(valorPago) : total,
+        subtotal,
         desconto: descontoGlobal,
         taxa_entrega: 0,
         total,
-        troco,
+        troco: pagamentos
+          ? pagamentos.reduce((soma, parte) => soma + (parte.recebido_centavos - parte.valor_centavos), 0) / 100
+          : troco,
         observacao: observacao || null,
         itens: itens.map((i: any) => ({
           produto_id: i.produto_id,
@@ -565,27 +700,29 @@ function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, o
         })),
       }
 
+      let dados: typeof pedidoData & { pagamentos?: ParteRacha[]; operacao_racha?: string } = pedidoData
+      if (pagamentos) {
+        const dadosRacha = { ...pedidoData, pagamentos }
+        const assinatura = JSON.stringify(dadosRacha)
+        if (operacao.current?.dados !== assinatura) {
+          operacao.current = { dados: assinatura, id: crypto.randomUUID() }
+        }
+        dados = { ...dadosRacha, operacao_racha: operacao.current.id }
+      }
       if (!window.api) {
         toast.success('Venda simulada (modo dev)')
-        onSuccess({ numero: '000001', token: 'TOKEN123', itens, total, troco, subtotal: pedidoData.subtotal, desconto: descontoGlobal, forma_pagamento: forma, forma_pagamento2: forma2 || null, valor_pago: parseFloat(valorPago) || total, valor_pago2: parseFloat(valor2) || null, cliente, observacao })
+        onSuccess({ ...dados, numero: '000001', token: 'TOKEN123', cliente, observacao })
         return
       }
 
-      const resultado = await window.api.pedidos.create(pedidoData)
-      onSuccess({
-        ...resultado,
-        itens, total, troco,
-        subtotal: pedidoData.subtotal,
-        desconto: descontoGlobal,
-        forma_pagamento: forma,
-        forma_pagamento2: forma2 || null,
-        valor_pago: parseFloat(valorPago) || total,
-        valor_pago2: parseFloat(valor2) || null,
-        cliente, observacao,
-      })
+      const resultado = await window.api.pedidos.create(dados)
+      onSuccess({ ...resultado, cliente, observacao })
     } catch (err) {
-      toast.error('Erro ao finalizar venda')
+      toast.error(err instanceof Error
+        ? err.message.replace(/^Error invoking remote method '[^']+': Error: /, '')
+        : 'Erro ao finalizar venda')
     } finally {
+      confirmando.current = false
       setLoading(false)
     }
   }
@@ -596,22 +733,23 @@ function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, o
     { id: 'debito', icon: CreditCard, label: 'Débito' },
     { id: 'credito', icon: CreditCard, label: 'Crédito' },
     { id: 'fiado', icon: User, label: 'Fiado' },
-    { id: 'misto', icon: CreditCard, label: 'Misto' },
+    { id: 'racha', icon: User, label: 'Rachar conta' },
   ] as const
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.7)' }}>
-      <div className="w-full max-w-lg rounded-2xl p-6 animate-in" style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
+      <div className="w-full max-w-lg max-h-[95vh] overflow-y-auto rounded-2xl p-6 animate-in" style={{ background: 'var(--card)', border: '1px solid var(--border)' }}>
         <div className="flex items-center justify-between mb-5">
           <div>
             <h2 className="text-lg font-bold">Pagamento</h2>
             <p className="text-2xl font-bold mt-1" style={{ color: '#F5A623' }}>{formatCurrency(total)}</p>
           </div>
-          <button onClick={onClose} className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10">
+          <button onClick={onClose} disabled={loading} className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 disabled:opacity-50">
             <X size={18} />
           </button>
         </div>
 
+        <fieldset disabled={loading}>
         {/* Formas de pagamento */}
         <div className="grid grid-cols-3 gap-2 mb-4">
           {FORMAS.map(f => {
@@ -633,6 +771,7 @@ function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, o
         </div>
 
         {/* Conteúdo por forma */}
+        {forma === 'racha' && <EditorRacha partes={partes} total={totalCentavos} erro={erroRacha} onChange={setPartes} />}
         {forma === 'dinheiro' && (
           <div className="space-y-3">
             <div>
@@ -744,11 +883,12 @@ function PagamentoModal({ total, cliente, onSetCliente, itens, descontoGlobal, o
 
         <button
           onClick={finalizar}
-          disabled={loading}
+          disabled={loading || Boolean(erroRacha)}
           className="w-full mt-4 py-3 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 disabled:opacity-50"
           style={{ background: '#22C55E', color: '#fff' }}>
           {loading ? 'Processando...' : '✓ Confirmar Venda'}
         </button>
+        </fieldset>
       </div>
     </div>
   )
@@ -793,7 +933,7 @@ function CupomModal({ venda, onClose }: { venda: any; onClose: () => void }) {
 
   const formaNome: Record<string, string> = {
     dinheiro: 'DINHEIRO', pix: 'PIX', debito: 'DÉBITO',
-    credito: 'CRÉDITO', fiado: 'FIADO', misto: 'MISTO',
+    credito: 'CRÉDITO', fiado: 'FIADO', misto: 'MISTO', racha: 'RACHA',
   }
 
   function imprimir() {
@@ -912,6 +1052,19 @@ function CupomModal({ venda, onClose }: { venda: any; onClose: () => void }) {
                   <span>{formaNome[venda.forma_pagamento2] || venda.forma_pagamento2}</span>
                 </div>
               )}
+              {venda.pagamentos?.map((parte: ParteRacha, indice: number) => (
+                <div key={indice}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>{indice + 1}. {formaPagamentoLabel(parte.meio)}</span>
+                    <span>{formatCurrency(parte.valor_centavos / 100)}</span>
+                  </div>
+                  {parte.recebido_centavos > parte.valor_centavos && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Troco</span><span>{formatCurrency((parte.recebido_centavos - parte.valor_centavos) / 100)}</span>
+                    </div>
+                  )}
+                </div>
+              ))}
               {venda.forma_pagamento === 'dinheiro' && (
                 <>
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>

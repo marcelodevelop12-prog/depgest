@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron'
 import { getDb } from '../database'
+import { dataLocal } from '../lib/datas'
 
 export function registerFinanceiroHandlers() {
   ipcMain.handle('financeiro:list-contas', (_, filters: any = {}) => {
@@ -33,36 +34,60 @@ export function registerFinanceiroHandlers() {
     const db = getDb()
     db.prepare(`
       UPDATE financeiro_contas SET pago = 1, data_pagamento = ?, valor_pago = ? WHERE id = ?
-    `).run(data.data_pagamento || new Date().toISOString().split('T')[0], data.valor_pago, id)
+    `).run(data.data_pagamento || dataLocal(), data.valor_pago, id)
     return true
   })
 
   ipcMain.handle('financeiro:get-fluxo', (_, periodo: any) => {
     const db = getDb()
     const entradas = db.prepare(`
-      SELECT date(cm.created_at) as data, SUM(cm.valor) as total
+      SELECT data_local(cm.created_at) as data, SUM(cm.valor) as total
       FROM caixa_movimentacoes cm
-      JOIN caixa_sessoes cs ON cs.id = cm.sessao_id
-      WHERE cm.tipo = 'entrada' AND date(cm.created_at) BETWEEN date(?) AND date(?)
-      GROUP BY date(cm.created_at)
+      LEFT JOIN pedidos p ON p.id = cm.referencia_pedido_id
+      WHERE cm.tipo = 'entrada' AND data_local(cm.created_at) BETWEEN date(?) AND date(?)
+        AND (p.status IS NULL OR p.status != 'cancelado' OR EXISTS (
+          SELECT 1 FROM caixa_movimentacoes estorno
+          WHERE estorno.referencia_pedido_id = p.id AND estorno.tipo = 'saida'
+        ))
+      GROUP BY data
       ORDER BY data
     `).all(periodo.inicio, periodo.fim)
 
     const saidas = db.prepare(`
-      SELECT date(created_at) as data, SUM(valor) as total
-      FROM financeiro_contas
-      WHERE tipo = 'pagar' AND pago = 1 AND date(data_pagamento) BETWEEN date(?) AND date(?)
+      WITH pagamentos AS (
+        SELECT date(data_pagamento) as data, COALESCE(valor_pago, valor) as valor
+        FROM financeiro_contas WHERE tipo = 'pagar' AND pago = 1
+        UNION ALL
+        SELECT data_local(created_at) as data, valor FROM caixa_movimentacoes
+        WHERE tipo = 'saida' AND referencia_pedido_id IS NOT NULL
+      )
+      SELECT data, SUM(valor) as total FROM pagamentos
+      WHERE data BETWEEN date(?) AND date(?)
       GROUP BY data ORDER BY data
     `).all(periodo.inicio, periodo.fim)
 
     const fiadoRecebido = db.prepare(`
-      SELECT date(created_at) as data, SUM(valor) as total
+      SELECT data_local(created_at) as data, SUM(valor) as total
       FROM fiado_movimentacoes
-      WHERE tipo = 'credito' AND date(created_at) BETWEEN date(?) AND date(?)
+      WHERE tipo = 'credito' AND referencia_pedido_id IS NULL
+        AND data_local(created_at) BETWEEN date(?) AND date(?)
       GROUP BY data ORDER BY data
     `).all(periodo.inicio, periodo.fim)
 
-    return { entradas, saidas, fiadoRecebido }
+    const movimentacoes = db.prepare(`
+      SELECT cm.id, cm.created_at, cm.tipo, cm.valor, cm.forma_pagamento, cm.descricao,
+        p.id as pedido_id, p.numero as pedido_numero, p.forma_pagamento as forma_pedido
+      FROM caixa_movimentacoes cm
+      JOIN pedidos p ON p.id = cm.referencia_pedido_id
+      WHERE cm.tipo IN ('entrada', 'saida') AND data_local(cm.created_at) BETWEEN date(?) AND date(?)
+        AND (cm.tipo = 'saida' OR p.status != 'cancelado' OR EXISTS (
+          SELECT 1 FROM caixa_movimentacoes estorno
+          WHERE estorno.referencia_pedido_id = p.id AND estorno.tipo = 'saida'
+        ))
+      ORDER BY cm.created_at DESC, cm.id DESC
+    `).all(periodo.inicio, periodo.fim)
+
+    return { entradas, saidas, fiadoRecebido, movimentacoes }
   })
 
   ipcMain.handle('financeiro:get-dre', (_, periodo: any) => {
@@ -71,7 +96,9 @@ export function registerFinanceiroHandlers() {
     const receitas = db.prepare(`
       SELECT SUM(cm.valor) as total
       FROM caixa_movimentacoes cm
-      WHERE cm.tipo = 'entrada' AND date(cm.created_at) BETWEEN date(?) AND date(?)
+      LEFT JOIN pedidos p ON p.id = cm.referencia_pedido_id
+      WHERE cm.tipo = 'entrada' AND data_local(cm.created_at) BETWEEN date(?) AND date(?)
+        AND (p.status IS NULL OR p.status != 'cancelado')
     `).get(periodo.inicio, periodo.fim) as any
 
     const custos = db.prepare(`
