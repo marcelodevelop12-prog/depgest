@@ -57,6 +57,7 @@ export default function Compras() {
   const [xmlModal, setXmlModal] = useState(false)
   const [xmlData, setXmlData] = useState<any>(null)
   const [saving, setSaving] = useState(false)
+  const [recebendo, setRecebendo] = useState<Set<number>>(() => new Set())
   const [form, setForm] = useState({ fornecedor_id: 0, data: new Date().toISOString().split('T')[0], nota_fiscal: '' })
   const [itens, setItens] = useState<ItemCompra[]>([{ ...EMPTY_ITEM }])
 
@@ -117,14 +118,30 @@ export default function Compras() {
   }
 
   async function receber(id: number) {
+    if (recebendo.has(id)) return
     if (!confirm('Confirmar recebimento desta compra? O estoque será atualizado.')) return
     if (!window.api) {
       setCompras(prev => prev.map(c => c.id === id ? { ...c, status: 'recebida' } : c))
       toast.success('Compra recebida e estoque atualizado')
       return
     }
-    try { await window.api.compras.receber(id); toast.success('Compra recebida'); load() }
-    catch { toast.error('Erro ao receber') }
+    setRecebendo(prev => new Set(prev).add(id))
+    try {
+      await window.api.compras.receber(id)
+      toast.success('Compra recebida')
+      await load()
+    } catch (error) {
+      const mensagem = error instanceof Error
+        ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+        : 'Erro ao receber'
+      toast.error(mensagem)
+    } finally {
+      setRecebendo(prev => {
+        const proximas = new Set(prev)
+        proximas.delete(id)
+        return proximas
+      })
+    }
   }
 
   async function cancelar(id: number) {
@@ -233,7 +250,7 @@ export default function Compras() {
                       <div className="flex items-center gap-1">
                         <button onClick={() => setDetailCompra(c)} className="p-1.5 rounded" style={{ color: '#3B82F6' }}><Eye className="w-4 h-4" /></button>
                         {c.status === 'pendente' && <>
-                          <button onClick={() => receber(c.id)} className="p-1.5 rounded" style={{ color: '#22C55E' }} title="Receber"><CheckCircle className="w-4 h-4" /></button>
+                          <button onClick={() => receber(c.id)} disabled={recebendo.has(c.id)} className="p-1.5 rounded disabled:opacity-50" style={{ color: '#22C55E' }} title="Receber"><CheckCircle className="w-4 h-4" /></button>
                           <button onClick={() => cancelar(c.id)} className="p-1.5 rounded" style={{ color: '#EF4444' }} title="Cancelar"><XCircle className="w-4 h-4" /></button>
                         </>}
                       </div>

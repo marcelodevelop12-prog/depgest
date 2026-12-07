@@ -131,10 +131,14 @@ export function registerFornecedorHandlers() {
 
   ipcMain.handle('compras:receber', (_, id: number) => {
     const db = getDb()
-    const compra = db.prepare('SELECT * FROM compras WHERE id = ?').get(id) as any
-    const itens = db.prepare('SELECT * FROM itens_compra WHERE compra_id = ?').all(id) as any[]
-
     const tx = db.transaction(() => {
+      const compra = db.prepare('SELECT status FROM compras WHERE id = ?').get(id) as { status: string } | undefined
+      if (!compra) throw new Error('Compra não encontrada.')
+      if (compra.status === 'recebida') throw new Error('Esta compra já foi recebida.')
+      if (compra.status === 'cancelada') throw new Error('Esta compra foi cancelada.')
+      if (compra.status !== 'pendente') throw new Error('Só é possível receber uma compra pendente.')
+
+      const itens = db.prepare('SELECT * FROM itens_compra WHERE compra_id = ?').all(id) as any[]
       db.prepare("UPDATE compras SET status = 'recebida' WHERE id = ?").run(id)
 
       for (const item of itens) {
@@ -155,7 +159,7 @@ export function registerFornecedorHandlers() {
         }
       }
     })
-    tx()
+    tx.immediate()
     return true
   })
 
