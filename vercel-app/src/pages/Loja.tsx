@@ -175,19 +175,6 @@ export default function Loja() {
 
       if (error) throw error
 
-      // Popula pedidos_rastreio imediatamente para o cliente ver o status sem esperar o lojista aceitar
-      const itensResumo = carrinho.map(i => ({ nome: i.nome, quantidade: i.quantidade, total: i.total }))
-      await supabase.from('pedidos_rastreio').insert({
-        token,
-        loja_id: loja.id,
-        cliente_nome: form.nome,
-        cliente_telefone: form.telefone,
-        itens_resumo: itensResumo,
-        total,
-        status: 'novo',
-        origem: 'online',
-        observacao: form.observacao || null,
-      })
       setTokenRastreio(token)
       setEtapa('confirmado')
     } catch (err) {

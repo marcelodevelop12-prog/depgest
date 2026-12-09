@@ -1,6 +1,7 @@
 import { ipcMain } from 'electron'
 import { getDb } from '../database'
 import { dataLocal } from '../lib/datas'
+import { arredondarDinheiro } from '../lib/valores'
 
 export function registerClienteHandlers() {
   ipcMain.handle('clientes:list', (_, filters: any = {}) => {
@@ -108,14 +109,14 @@ export function registerClienteHandlers() {
     const totalRecebido = movs.filter(m => m.tipo === 'credito' && m.referencia_pedido_id == null)
       .reduce((s, m) => s + m.valor, 0)
     const saldoInicial = movs[0].saldo_anterior ?? 0
-    const saldoFinal = movs[movs.length - 1].saldo_posterior ?? 0
+    const saldoFinal = arredondarDinheiro(movs[movs.length - 1].saldo_posterior ?? 0)
 
     const cliente = db.prepare('SELECT nome FROM clientes WHERE id = ?').get(clienteId) as any
     const ultimo = db.prepare('SELECT MAX(numero) as n FROM fiado_ciclos WHERE cliente_id = ?').get(clienteId) as any
     const numero = (ultimo?.n || 0) + 1
 
     // Fechar = o cliente acertou a conta. O total recebido inclui o acerto final (saldo que faltava).
-    const creditosTotais = totalRecebido + (saldoFinal > 0 ? saldoFinal : 0)
+    const creditosTotais = arredondarDinheiro(totalRecebido + Math.max(0, saldoFinal))
 
     const tx = db.transaction(() => {
       // Se ainda havia saldo devedor, registra o acerto final que quita a conta
@@ -177,7 +178,7 @@ export function registerClienteHandlers() {
     const db = getDb()
     const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(data.cliente_id) as any
     const saldoAnterior = cliente?.saldo_fiado || 0
-    const saldoPosterior = saldoAnterior + data.valor
+    const saldoPosterior = arredondarDinheiro(saldoAnterior + data.valor)
 
     const tx = db.transaction(() => {
       db.prepare(`

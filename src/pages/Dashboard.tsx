@@ -1,8 +1,21 @@
 import { useEffect, useState } from 'react'
 import { ShoppingCart, Package, Clock, CheckCircle, AlertTriangle, TrendingUp, Users, Wallet } from 'lucide-react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts'
-import { dataLocal, formatCurrency, formatDateTime, statusLabel } from '../lib/utils'
+import { dataLocal, formatCurrency, formatDate, formatDateTime, statusLabel } from '../lib/utils'
 import { useNavigate } from 'react-router-dom'
+
+interface ContaPendente {
+  id: number
+  tipo: 'pagar' | 'receber'
+  descricao: string
+  valor: number
+  vencimento: string | null
+}
+
+interface ContaComAlerta extends ContaPendente {
+  vencimento: string
+  dias: number
+}
 
 interface DashData {
   totalVendasHoje: number
@@ -10,10 +23,23 @@ interface DashData {
   pedidosAbertos: number
   pedidosEntregues: number
   totalFiado: number
+  contasAPagar: number
+  contasAReceber: number
   saldoCaixa: number
   vendasSemana: { data: string; total: number }[]
   ultimosPedidos: any[]
-  alertas: { estoqueMinimo: any[]; contasVencer: any[] }
+  alertas: { estoqueMinimo: any[]; contasVencer: ContaComAlerta[] }
+}
+
+function alertasDeVencimento(contas: ContaPendente[], hoje: string): ContaComAlerta[] {
+  const diaAtual = Date.parse(hoje)
+  return contas.flatMap(conta => {
+    if (!conta.vencimento) return []
+    // As datas do Financeiro não têm horário. A diferença em dias civis independe do fuso.
+    const dias = (Date.parse(conta.vencimento) - diaAtual) / 86_400_000
+    if (!Number.isInteger(dias) || dias > 3) return []
+    return [{ ...conta, vencimento: conta.vencimento, dias }]
+  })
 }
 
 function resumoItens(itens: any): string {
@@ -33,6 +59,7 @@ export default function Dashboard() {
   const navigate = useNavigate()
   const [data, setData] = useState<DashData | null>(null)
   const [loading, setLoading] = useState(true)
+  const [erro, setErro] = useState(false)
   const [diasVendas, setDiasVendas] = useState(7)
 
   useEffect(() => {
@@ -54,18 +81,23 @@ export default function Dashboard() {
       const hoje = dataLocal(agora)
       const inicioPeriodo = new Date(agora)
       inicioPeriodo.setDate(agora.getDate() - (diasVendas - 1))
-      const [pedidos, vendas, estoque, caixa, clientes] = await Promise.all([
+      const [pedidos, vendas, estoque, caixa, clientes, contas] = await Promise.all([
         window.api.pedidos.list({ data: hoje }),
         window.api.relatorios.vendas({ inicio: dataLocal(inicioPeriodo), fim: hoje }),
         window.api.estoque.alertas(),
         window.api.caixa.getResumo(),
         window.api.clientes.list({ com_fiado: true }),
+        window.api.financeiro.listContas({ pago: false }),
       ])
 
       const abertos = pedidos.filter((p: any) => ['novo', 'separando', 'a_caminho'].includes(p.status))
       const entregues = pedidos.filter((p: any) => p.status === 'entregue')
       const totalHoje = pedidos.filter((p: any) => p.status !== 'cancelado').reduce((s: number, p: any) => s + p.total, 0)
       const totalFiado = clientes.reduce((s: number, c: any) => s + (c.saldo_fiado || 0), 0)
+
+      const somarContas = (tipo: 'pagar' | 'receber') => contas
+        .filter((conta: { tipo: string }) => conta.tipo === tipo)
+        .reduce((total: number, conta: { valor: number }) => total + Math.round(conta.valor * 100), 0) / 100
 
       // Monta o período completo, preenchendo com 0 os dias sem venda
       const porDia: Record<string, number> = {}
@@ -78,7 +110,10 @@ export default function Dashboard() {
         return { data: `${dia}/${m}`, total: porDia[iso] || 0 }
       })
 
+      setErro(false)
       setData({
+        contasAPagar: somarContas('pagar'),
+        contasAReceber: somarContas('receber'),
         totalVendasHoje: totalHoje,
         pedidosHoje: pedidos.length,
         pedidosAbertos: abertos.length,
@@ -87,10 +122,10 @@ export default function Dashboard() {
         saldoCaixa: caixa?.saldo_esperado || 0,
         vendasSemana,
         ultimosPedidos: pedidos.slice(0, 8).map((p: any) => ({ ...p, itens_resumo: resumoItens(p.itens) })),
-        alertas: { estoqueMinimo: estoque, contasVencer: [] },
+        alertas: { estoqueMinimo: estoque, contasVencer: alertasDeVencimento(contas, hoje) },
       })
     } catch {
-      setData(mockData)
+      setErro(true)
     } finally {
       setLoading(false)
     }
@@ -98,7 +133,13 @@ export default function Dashboard() {
 
   if (loading) return <PageLoading />
 
-  const d = data!
+  if (erro || !data) return (
+    <div className="h-full flex flex-col items-center justify-center gap-3">
+      <p>Não foi possível carregar os dados da loja.</p>
+      <button type="button" onClick={loadData} className="text-amber-400">Tentar novamente</button>
+    </div>
+  )
+  const d = data
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -111,13 +152,15 @@ export default function Dashboard() {
 
       <div className="flex-1 overflow-y-auto scroll-area p-6 space-y-6">
         {/* Cards métricas */}
-        <div className="grid grid-cols-3 xl:grid-cols-6 gap-4">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
           <MetricCard icon={TrendingUp} label="Vendas Hoje" value={formatCurrency(d.totalVendasHoje)} color="#22C55E" onClick={() => navigate('/relatorios')} />
           <MetricCard icon={ShoppingCart} label="Pedidos Hoje" value={String(d.pedidosHoje)} color="#3B82F6" onClick={() => navigate('/pedidos')} />
           <MetricCard icon={Clock} label="Em Aberto" value={String(d.pedidosAbertos)} color="#F5A623" onClick={() => navigate('/pedidos')} />
           <MetricCard icon={CheckCircle} label="Entregues" value={String(d.pedidosEntregues)} color="#22C55E" />
           <MetricCard icon={Users} label="Total Fiado" value={formatCurrency(d.totalFiado)} color="#EF4444" onClick={() => navigate('/clientes')} />
           <MetricCard icon={Wallet} label="Saldo Caixa" value={formatCurrency(d.saldoCaixa)} color="#A855F7" onClick={() => navigate('/caixa')} />
+          <MetricCard icon={Wallet} label="Contas a pagar" value={formatCurrency(d.contasAPagar)} color="#EF4444" onClick={() => navigate('/financeiro')} />
+          <MetricCard icon={Wallet} label="Contas a receber" value={formatCurrency(d.contasAReceber)} color="#22C55E" onClick={() => navigate('/financeiro?aba=receber')} />
         </div>
 
         <div className="grid grid-cols-3 gap-4">
@@ -178,7 +221,36 @@ export default function Dashboard() {
                 ✓ Nenhum alerta no momento
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-3">
+                {d.alertas.contasVencer.length > 0 && (
+                  <section>
+                    <h4 className="mb-1 text-xs font-semibold">
+                      Contas vencidas ou a vencer ({d.alertas.contasVencer.length})
+                    </h4>
+                    <ul className="max-h-56 space-y-1 overflow-y-auto scroll-area">
+                      {d.alertas.contasVencer.map(conta => (
+                        <li key={conta.id}>
+                          <button type="button" onClick={() => navigate('/financeiro?aba=' + conta.tipo)}
+                            className="flex w-full items-start justify-between gap-2 rounded-lg p-2 text-left hover:bg-white/5">
+                            <span className="min-w-0">
+                              <span className="block break-words text-xs font-medium">{conta.descricao}</span>
+                              <span className="block text-xs" style={{ color: 'var(--text-secondary)' }}>
+                                {conta.tipo === 'pagar' ? 'A pagar' : 'A receber'} · {formatDate(conta.vencimento)}
+                              </span>
+                            </span>
+                            <span className="shrink-0 text-right text-xs">
+                              <span className="block font-medium">{formatCurrency(conta.valor)}</span>
+                              <span className="block" style={{ color: conta.dias < 0 ? '#EF4444' : '#F5A623' }}>
+                                {conta.dias < 0 ? 'Vencida' : conta.dias === 0 ? 'Vence hoje' :
+                                  conta.dias === 1 ? 'Vence amanhã' : 'Vence em ' + conta.dias + ' dias'}
+                              </span>
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
                 {d.alertas.estoqueMinimo.slice(0, 5).map((p: any) => (
                   <div key={p.id} className="flex items-center gap-2 p-2 rounded-lg cursor-pointer hover:bg-white/5 transition-colors"
                     onClick={() => navigate('/estoque')}>
@@ -270,6 +342,8 @@ const mockData: DashData = {
   pedidosAbertos: 2,
   pedidosEntregues: 5,
   totalFiado: 380,
+  contasAPagar: 0,
+  contasAReceber: 0,
   saldoCaixa: 950,
   vendasSemana: [
     { data: 'Seg', total: 850 }, { data: 'Ter', total: 1200 },

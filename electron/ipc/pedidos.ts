@@ -3,7 +3,7 @@ import { getDb } from '../database'
 import { aplicarDesconto, arredondarDinheiro, percentualDesconto } from '../lib/valores'
 import { validarRacha, type ParteRacha } from '../lib/racha'
 import crypto from 'crypto'
-import { supabaseAdmin as supabase } from '../lib/supabase'
+import { supabaseAdmin as supabase, supabase as supabaseAnon } from '../lib/supabase'
 
 function gerarNumero(): string {
   const db = getDb()
@@ -61,19 +61,27 @@ function resolverItensComPreco(db: any, itens: any[]): any[] {
 // Lança erro (aborta a transação) se o saldo ficaria negativo.
 function baixarEstoqueItem(db: any, item: any, pedidoId: number, motivo: string) {
   if (!item.produto_id) return
+  const unidade = item.produto_unidade_id ? db.prepare(
+    'SELECT quantidade_base FROM produto_unidades WHERE id = ? AND produto_id = ?'
+  ).get(item.produto_unidade_id, item.produto_id) as { quantidade_base: number | null } | undefined : undefined
+  const quantidadeBase = unidade?.quantidade_base ?? 1
+  if (!Number.isFinite(quantidadeBase) || quantidadeBase <= 0) {
+    throw new Error('A apresentação selecionada tem uma quantidade base inválida.')
+  }
+  const quantidadeEstoque = item.quantidade * quantidadeBase
   const saldoRow = db.prepare(`
     SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
     FROM estoque_movimentacoes WHERE produto_id = ?
   `).get(item.produto_id) as any
   const saldoAtual = saldoRow?.s ?? 0
-  if (saldoAtual - item.quantidade < 0) {
-    throw new Error(`Estoque insuficiente para "${item.nome}". Saldo atual: ${saldoAtual}, quantidade pedida: ${item.quantidade}`)
+  if (saldoAtual - quantidadeEstoque < 0) {
+    throw new Error(`Estoque insuficiente para "${item.nome}". Saldo atual: ${saldoAtual}, quantidade necessária: ${quantidadeEstoque}`)
   }
   db.prepare(`
     INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
     VALUES (?, ?, 'saida', ?, ?, ?, ?, 'pedido', ?)
-  `).run(item.produto_id, item.produto_unidade_id || null, item.quantidade,
-    saldoAtual, saldoAtual - item.quantidade, motivo, pedidoId)
+  `).run(item.produto_id, item.produto_unidade_id || null, quantidadeEstoque,
+    saldoAtual, saldoAtual - quantidadeEstoque, motivo, pedidoId)
 }
 
 // Reverte por completo o efeito financeiro de um pedido (estoque + fiado + caixa).
@@ -83,24 +91,22 @@ function estornarPedido(db: any, pedidoId: number, motivo: string) {
   if (!pedido) throw new Error('Pedido não encontrado')
   if (pedido.status === 'cancelado') return
 
-  const itens = db.prepare('SELECT * FROM itens_pedido WHERE pedido_id = ?').all(pedidoId) as any[]
-  for (const item of itens) {
-    if (!item.produto_id) continue
-    const saldoRow = db.prepare(`
-      SELECT COALESCE(SUM(CASE WHEN tipo='entrada' THEN quantidade ELSE -quantidade END), 0) as s
-      FROM estoque_movimentacoes WHERE produto_id = ?
-    `).get(item.produto_id) as any
-    const saldoAtual = saldoRow?.s ?? 0
-    db.prepare(`
-      INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id)
-      VALUES (?, ?, 'entrada', ?, ?, ?, 'Estorno - pedido cancelado', 'pedido_cancelamento', ?)
-    `).run(item.produto_id, item.produto_unidade_id, item.quantidade, saldoAtual, saldoAtual + item.quantidade, pedidoId)
+  // A saída registrada preserva a quantidade real, mesmo se o cadastro mudar depois da venda.
+  const saidas = db.prepare(
+    "SELECT produto_id, produto_unidade_id, quantidade FROM estoque_movimentacoes WHERE tipo = 'saida' AND referencia_tipo = 'pedido' AND referencia_id = ?"
+  ).all(pedidoId) as { produto_id: number; produto_unidade_id: number | null; quantidade: number }[]
+  for (const saida of saidas) {
+    const saldo = db.prepare("SELECT COALESCE(SUM(CASE WHEN tipo = 'entrada' THEN quantidade ELSE -quantidade END), 0) FROM estoque_movimentacoes WHERE produto_id = ?")
+      .pluck().get(saida.produto_id) as number
+    db.prepare(
+      "INSERT INTO estoque_movimentacoes (produto_id, produto_unidade_id, tipo, quantidade, saldo_anterior, saldo_posterior, motivo, referencia_tipo, referencia_id) VALUES (?, ?, 'entrada', ?, ?, ?, ?, 'pedido_cancelamento', ?)"
+    ).run(saida.produto_id, saida.produto_unidade_id, saida.quantidade, saldo, saldo + saida.quantidade, 'Estorno - pedido cancelado', pedidoId)
   }
 
   if (pedido.forma_pagamento === 'fiado' && pedido.cliente_id) {
     const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(pedido.cliente_id) as any
     const saldoAnt = cliente?.saldo_fiado || 0
-    const saldoPost = saldoAnt - pedido.total
+    const saldoPost = arredondarDinheiro(saldoAnt - pedido.total)
     db.prepare(`
       INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, referencia_pedido_id)
       VALUES (?, 'credito', ?, ?, ?, 'Estorno - pedido cancelado', ?)
@@ -133,7 +139,7 @@ function estornarPedido(db: any, pedidoId: number, motivo: string) {
     .run(motivo || null, pedidoId)
 }
 
-async function syncPedidoSupabase(pedidoId: number) {
+async function syncPedidoSupabase(pedidoId: number, reenvioOnline = false) {
   const db = getDb()
   const licenca = db.prepare('SELECT * FROM licenca LIMIT 1').get() as any
   if (!licenca?.supabase_loja_id) return
@@ -163,11 +169,43 @@ async function syncPedidoSupabase(pedidoId: number) {
     payload.motoboy_nome = motoboy?.nome || null
   }
 
-  await supabase.from('pedidos_rastreio').upsert(payload, { onConflict: 'token' })
-  db.prepare('UPDATE pedidos SET supabase_synced = 1 WHERE id = ?').run(pedidoId)
+  const resultado = await supabase.from('pedidos_rastreio').upsert(payload, { onConflict: 'token' })
+  if (!reenvioOnline || !resultado?.error) {
+    db.prepare('UPDATE pedidos SET supabase_synced = 1 WHERE id = ?').run(pedidoId)
+  }
+  return resultado?.error
+}
+
+async function sincronizarAceiteOnline(pedidoOnlineId: string, pedidoId: number, reenvio = false) {
+  const envios = await Promise.allSettled([
+    (async () => {
+      const licenca = getDb().prepare('SELECT chave, supabase_loja_id FROM licenca WHERE ativa = 1 LIMIT 1').get() as
+        { chave: string; supabase_loja_id: string | null } | undefined
+      if (!licenca?.chave || !licenca.supabase_loja_id) throw new Error('Loja sem licença ativa vinculada.')
+      const { data, error } = await supabaseAnon.functions.invoke('sincronizar-pedido-online', {
+        body: { chave: licenca.chave, lojaId: licenca.supabase_loja_id, pedidoOnlineId },
+      })
+      if (error) throw error
+      if (data?.sincronizado !== true) throw new Error('O servidor não confirmou a sincronização do pedido.')
+    })(),
+    (async () => {
+      const erro = await syncPedidoSupabase(pedidoId, reenvio)
+      if (erro) throw erro
+    })(),
+  ])
+  const tabelas = ['pedidos_online', 'pedidos_rastreio']
+  envios.forEach((envio, i) => {
+    if (envio.status === 'rejected') {
+      console.error('[aceitar-online] erro ao sincronizar', tabelas[i], pedidoOnlineId, envio.reason?.message ?? envio.reason)
+    }
+  })
+  return envios[0].status === 'fulfilled'
 }
 
 export function registerPedidoHandlers() {
+  const aceitesOnlineEmAndamento = new Set<string>()
+  const totalAceitesPorPedido = new Map<string, number>()
+
   ipcMain.handle('pedidos:list', (_, filters: any = {}) => {
     const db = getDb()
     let sql = `
@@ -317,7 +355,7 @@ export function registerPedidoHandlers() {
       if (data.forma_pagamento === 'fiado' && data.cliente_id) {
         const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(data.cliente_id) as any
         const saldoAnt = cliente?.saldo_fiado || 0
-        const saldoPost = saldoAnt + total
+        const saldoPost = arredondarDinheiro(saldoAnt + total)
         db.prepare(`INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, referencia_pedido_id) VALUES (?, 'debito', ?, ?, ?, 'Venda fiado', ?)`).run(data.cliente_id, total, saldoAnt, saldoPost, pedidoId)
         db.prepare('UPDATE clientes SET saldo_fiado = ? WHERE id = ?').run(saldoPost, data.cliente_id)
       }
@@ -418,16 +456,22 @@ export function registerPedidoHandlers() {
     const db = getDb()
     console.log('[aceitar-online] iniciando, id:', pedidoOnlineId)
 
-    // Idempotência: se este pedido online já foi aceito (duplo-clique / reenvio),
-    // retorna o pedido local existente em vez de criar outro e baixar estoque 2x.
-    const jaAceito = db.prepare('SELECT id, numero FROM pedidos WHERE pedido_online_id = ?').get(pedidoOnlineId) as any
-    if (jaAceito) {
-      console.log('[aceitar-online] pedido já aceito anteriormente, id:', jaAceito.id)
-      supabase.from('pedidos_online').update({ sincronizado: true }).eq('id', pedidoOnlineId).then(() => {})
-      return { ok: true, pedido_id: jaAceito.id, numero: jaAceito.numero, jaExistia: true }
-    }
+    const concorrente = aceitesOnlineEmAndamento.has(pedidoOnlineId)
+    aceitesOnlineEmAndamento.add(pedidoOnlineId)
+    totalAceitesPorPedido.set(pedidoOnlineId, (totalAceitesPorPedido.get(pedidoOnlineId) ?? 0) + 1)
 
     try {
+      const buscarPedidoLocal = db.prepare('SELECT id, numero FROM pedidos WHERE pedido_online_id = ?')
+      const jaAceito = buscarPedidoLocal.get(pedidoOnlineId) as { id: number; numero: string } | undefined
+      if (jaAceito) {
+        console.log('[aceitar-online] pedido já aceito anteriormente, id:', jaAceito.id)
+        const confirmado = concorrente || await sincronizarAceiteOnline(pedidoOnlineId, jaAceito.id, true)
+        return {
+          ok: true, pedido_id: jaAceito.id, numero: jaAceito.numero, jaExistia: true,
+          ...(!confirmado && { sincronizacaoPendente: true }),
+        }
+      }
+
       // 1. Busca o pedido no Supabase
       const { data: online, error: fetchErr } = await supabase
         .from('pedidos_online')
@@ -468,23 +512,81 @@ export function registerPedidoHandlers() {
 
       console.log('[aceitar-online] localIdMap:', localIdMap)
 
-      const itensBrutos = onlineItens.map((i: any) => ({
-        produto_id: localIdMap[i.produto_id] || i.produto_local_id || null,
-        produto_unidade_id: null as number | null,
-        nome: i.nome,
-        tipo: i.tipo || 'unidade',
-        quantidade: i.quantidade,
-      }))
+      const unidadeIds = [...new Set(onlineItens
+        .filter(item => item.unidade_id && item.tipo && item.tipo !== 'unidade')
+        .map(item => item.unidade_id))]
+      const unidadesOnline = new Map<string, { produto_id: string; unidade_local_id: number | null }>()
+      if (unidadeIds.length > 0) {
+        try {
+          const { data, error } = await supabase
+            .from('cardapio_unidades')
+            .select('id, produto_id, unidade_local_id')
+            .in('id', unidadeIds)
+          if (error) throw error
+          for (const unidade of data ?? []) unidadesOnline.set(unidade.id, unidade)
+        } catch (error) {
+          console.error('[aceitar-online] erro ao consultar unidades do cardápio:', error)
+          return { ok: false, erro: 'Não foi possível consultar as unidades do cardápio. Tente novamente.' }
+        }
+      }
 
-      const numero = gerarNumero()
+      type UnidadeLocal = { id: number; tipo: string; preco_venda: number }
+      const buscarPorId = db.prepare(
+        'SELECT id, tipo, preco_venda FROM produto_unidades WHERE id = ? AND produto_id = ? AND ativo = 1'
+      )
+      const buscarPorTipo = db.prepare(
+        'SELECT id, tipo, preco_venda FROM produto_unidades WHERE produto_id = ? AND tipo = ? AND ativo = 1 LIMIT 2'
+      )
+      const itensResolvidos = onlineItens.map(item => {
+        const produtoId = localIdMap[item.produto_id] || item.produto_local_id
+        if (!produtoId) throw new Error(`Produto local não encontrado para "${item.nome}".`)
+
+        const tipo = item.tipo || 'unidade'
+        const publicada = tipo === 'unidade' ? undefined : unidadesOnline.get(item.unidade_id)
+        if (publicada && item.produto_id && publicada.produto_id !== item.produto_id) {
+          throw new Error(`A unidade do cardápio não pertence ao produto "${item.nome}".`)
+        }
+
+        let unidade: UnidadeLocal | undefined
+        if (publicada?.unidade_local_id != null) {
+          unidade = buscarPorId.get(publicada.unidade_local_id, produtoId) as UnidadeLocal | undefined
+        } else {
+          const candidatas = buscarPorTipo.all(produtoId, tipo) as UnidadeLocal[]
+          if (candidatas.length === 0) {
+            throw new Error(`Não há apresentação local ativa do tipo "${tipo}" para "${item.nome}".`)
+          }
+          if (candidatas.length > 1) {
+            throw new Error(`Há mais de uma apresentação ativa do tipo "${tipo}" para "${item.nome}".`)
+          }
+          unidade = candidatas[0]
+        }
+        if (!unidade) {
+          throw new Error(`Não foi encontrada uma unidade local ativa que pertença ao produto "${item.nome}".`)
+        }
+
+        return {
+          produto_id: produtoId,
+          produto_unidade_id: unidade.id,
+          nome: item.nome,
+          tipo: unidade.tipo,
+          quantidade: item.quantidade,
+          preco_unitario: unidade.preco_venda,
+          total: aplicarDesconto(unidade.preco_venda * item.quantidade, 0),
+        }
+      })
+
       const token = online.token_rastreio
       const taxaEntregaOnline = online.taxa_entrega ?? 0
       const formaPagamento = online.forma_pagamento || 'pix'
 
-      console.log('[aceitar-online] iniciando transação SQLite, numero:', numero)
-
       // 4. Transação: cliente + pedido + itens + estoque + caixa + fiado
       const tx = db.transaction(() => {
+        const existente = buscarPedidoLocal.get(pedidoOnlineId) as { id: number; numero: string } | undefined
+        if (existente) return { pedidoId: existente.id, numero: existente.numero, jaExistia: true }
+
+        const numero = gerarNumero()
+        console.log('[aceitar-online] iniciando transação SQLite, numero:', numero)
+
         // ── Resolve cliente_id ────────────────────────────────────────────
         let clienteId: number | null = null
         const telefone = online.cliente_telefone?.replace(/\D/g, '') || null
@@ -503,9 +605,6 @@ export function registerPedidoHandlers() {
           }
         }
 
-        // Preço vem do catálogo, nunca do payload do pedido online (que veio de um
-        // formulário público na internet e pode ter sido adulterado antes do checkout).
-        const itensResolvidos = resolverItensComPreco(db, itensBrutos)
         const subtotal = arredondarDinheiro(itensResolvidos.reduce((s: number, i: any) => s + i.total, 0))
         const total = arredondarDinheiro(subtotal + taxaEntregaOnline)
 
@@ -561,7 +660,7 @@ export function registerPedidoHandlers() {
         if (formaPagamento === 'fiado' && clienteId) {
           const cliente = db.prepare('SELECT saldo_fiado FROM clientes WHERE id = ?').get(clienteId) as any
           const saldoAnt = cliente?.saldo_fiado ?? 0
-          const saldoPost = saldoAnt + total
+          const saldoPost = arredondarDinheiro(saldoAnt + total)
           db.prepare(`
             INSERT INTO fiado_movimentacoes (cliente_id, tipo, valor, saldo_anterior, saldo_posterior, descricao, referencia_pedido_id)
             VALUES (?, 'debito', ?, ?, ?, 'Venda Online fiado', ?)
@@ -570,21 +669,28 @@ export function registerPedidoHandlers() {
           console.log('[aceitar-online] fiado registrado, cliente_id:', clienteId, 'saldo:', saldoPost)
         }
 
-        return pedidoId
+        return { pedidoId, numero, jaExistia: false }
       })
 
-      const pedidoId = tx()
+      const { pedidoId, numero, jaExistia } = tx.immediate()
       console.log('[aceitar-online] transação concluída, pedido_id:', pedidoId)
 
-      // 5. Sync Supabase em background
-      supabase.from('pedidos_online').update({ sincronizado: true }).eq('id', pedidoOnlineId).then(() => {})
-      syncPedidoSupabase(pedidoId).catch(e => console.error('[aceitar-online] syncPedidoSupabase erro:', e?.message))
-
-      return { ok: true, pedido_id: pedidoId, numero }
+      if (jaExistia) return { ok: true, pedido_id: pedidoId, numero, jaExistia: true }
+      const confirmado = await sincronizarAceiteOnline(pedidoOnlineId, pedidoId)
+      return { ok: true, pedido_id: pedidoId, numero, ...(!confirmado && { sincronizacaoPendente: true }) }
     } catch (e: any) {
       console.error('[aceitar-online] ERRO INESPERADO:', e?.message)
       console.error('[aceitar-online] stack:', e?.stack)
       return { ok: false, erro: e?.message || 'Erro desconhecido ao aceitar pedido' }
+    } finally {
+      // Outra chamada pode ter gravado o pedido e ainda estar sincronizando.
+      const restantes = (totalAceitesPorPedido.get(pedidoOnlineId) ?? 1) - 1
+      if (restantes === 0) {
+        totalAceitesPorPedido.delete(pedidoOnlineId)
+        aceitesOnlineEmAndamento.delete(pedidoOnlineId)
+      } else {
+        totalAceitesPorPedido.set(pedidoOnlineId, restantes)
+      }
     }
   })
 

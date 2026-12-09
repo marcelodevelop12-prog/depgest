@@ -120,7 +120,7 @@ export function registerCaixaHandlers() {
       total_sangrias: totalSangrias,
       total_suprimentos: totalSuprimentos,
       total_saidas: totalSangrias + totalOutrasSaidas,
-      saldo_esperado: sessao.valor_inicial + totalEntradas + totalSuprimentos - totalSangrias - totalOutrasSaidas,
+      saldo_esperado: arredondarDinheiro(sessao.valor_inicial + totalEntradas + totalSuprimentos - totalSangrias - totalOutrasSaidas),
       saldo_gaveta: arredondarDinheiro(sessao.valor_inicial + porForma.dinheiro + totalSuprimentos - totalSangrias - (outrasSaidas?.dinheiro || 0)),
     }
   })

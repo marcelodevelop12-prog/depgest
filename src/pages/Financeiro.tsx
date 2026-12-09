@@ -1,6 +1,7 @@
 import { useLayoutEffect, useState } from 'react'
 import { Plus, X, Check, AlertCircle, TrendingUp, TrendingDown, BarChart3, DollarSign } from 'lucide-react'
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from 'recharts'
+import { useSearchParams } from 'react-router-dom'
 import toast from 'react-hot-toast'
 import { dataLocal, formatCurrency, formatDate } from '../lib/utils'
 import MovimentacoesCaixa from '../components/MovimentacoesCaixa'
@@ -8,7 +9,11 @@ import MovimentacoesCaixa from '../components/MovimentacoesCaixa'
 type Aba = 'pagar' | 'receber' | 'fluxo' | 'dre'
 
 export default function Financeiro() {
-  const [aba, setAba] = useState<Aba>('pagar')
+  const [parametros, setParametros] = useSearchParams()
+  const abaSolicitada = parametros.get('aba')
+  const aba: Aba = abaSolicitada === 'receber' || abaSolicitada === 'fluxo' || abaSolicitada === 'dre'
+    ? abaSolicitada
+    : 'pagar'
   const [contas, setContas] = useState<any[]>([])
   const [fluxo, setFluxo] = useState<any>(null)
   const [dre, setDre] = useState<any>(null)
@@ -97,7 +102,7 @@ export default function Financeiro() {
             { id: 'fluxo', label: 'Fluxo de Caixa' },
             { id: 'dre', label: 'DRE' },
           ] as { id: Aba; label: string }[]).map(t => (
-            <button key={t.id} onClick={() => setAba(t.id)}
+            <button key={t.id} onClick={() => setParametros({ aba: t.id }, { replace: true })}
               className="px-4 py-2 rounded-lg text-sm font-medium transition-colors"
               style={{
                 background: aba === t.id ? '#F5A62320' : 'transparent',

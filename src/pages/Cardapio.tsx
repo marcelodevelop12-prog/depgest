@@ -20,6 +20,7 @@ export default function Cardapio() {
   const [uploadingLogo, setUploadingLogo] = useState(false)
   const logoInputRef = useRef<HTMLInputElement>(null)
   const [pedidosOnline, setPedidosOnline] = useState<any[]>([])
+  const [aceitandoPedidos, setAceitandoPedidos] = useState<Set<string>>(() => new Set())
   const [aba, setAba] = useState<'config' | 'produtos' | 'pedidos'>('config')
   const [fotosUrl, setFotosUrl] = useState<Record<number, string>>({})
 
@@ -172,13 +173,32 @@ export default function Cardapio() {
   }
 
   async function aceitarPedido(pedidoOnlineId: string) {
+    if (aceitandoPedidos.has(pedidoOnlineId)) return
     if (!window.api) { toast.success('Pedido aceito (mock)'); return }
-    const result = await window.api.pedidos.aceitarOnline(pedidoOnlineId)
-    if (result.ok) {
-      toast.success(`Pedido #${result.numero} criado!`)
-      loadPedidosOnline()
-    } else {
-      toast.error(result.erro || 'Erro ao aceitar pedido')
+
+    setAceitandoPedidos(prev => new Set(prev).add(pedidoOnlineId))
+    try {
+      const result = await window.api.pedidos.aceitarOnline(pedidoOnlineId)
+      if (!result.ok) throw new Error(result.erro || 'Erro ao aceitar pedido')
+      if (result.sincronizacaoPendente) {
+        toast.error('Pedido salvo no DepGest. O servidor ainda não confirmou a sincronização. Tente aceitar de novo.')
+      } else if (result.jaExistia) {
+        toast.success(`Pedido #${result.numero} sincronizado!`)
+      } else {
+        toast.success(`Pedido #${result.numero} criado!`)
+      }
+      await loadPedidosOnline()
+    } catch (error) {
+      const mensagem = error instanceof Error
+        ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+        : 'Erro ao aceitar pedido'
+      toast.error(mensagem)
+    } finally {
+      setAceitandoPedidos(prev => {
+        const proximos = new Set(prev)
+        proximos.delete(pedidoOnlineId)
+        return proximos
+      })
     }
   }
 
@@ -566,8 +586,8 @@ export default function Cardapio() {
                     <span className="font-bold text-lg" style={{ color: '#F5A623' }}>
                       {formatCurrency(p.total)}
                     </span>
-                    <button onClick={() => aceitarPedido(p.id)}
-                      className="px-4 py-2 rounded-xl text-sm font-semibold"
+                    <button onClick={() => aceitarPedido(p.id)} disabled={aceitandoPedidos.has(p.id)}
+                      className="px-4 py-2 rounded-xl text-sm font-semibold disabled:opacity-50"
                       style={{ background: '#22C55E', color: '#fff' }}>
                       ✓ Aceitar Pedido
                     </button>

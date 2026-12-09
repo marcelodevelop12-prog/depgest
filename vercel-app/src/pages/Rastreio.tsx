@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { Package, CheckCircle, Truck, Clock, XCircle, RefreshCw } from 'lucide-react'
 import { supabase, formatCurrency } from '../lib/supabase'
@@ -29,21 +29,29 @@ export default function Rastreio() {
   const { token } = useParams<{ token: string }>()
   const [pedido, setPedido] = useState<any>(null)
   const [loading, setLoading] = useState(true)
+  const [erroConsulta, setErroConsulta] = useState(false)
   const [ultimaAtt, setUltimaAtt] = useState(new Date())
+  const ultimaConsulta = useRef(0)
 
   useEffect(() => {
+    setPedido(null)
+    setLoading(true)
     loadPedido()
 
     // Realtime subscription
     const channel = supabase
       .channel(`rastreio:${token}`)
       .on('postgres_changes', {
-        event: 'UPDATE',
+        event: '*',
         schema: 'public',
         table: 'pedidos_rastreio',
         filter: `token=eq.${token}`,
       }, (payload) => {
+        if (!('token' in payload.new) || payload.new.token !== token) return
+        ultimaConsulta.current += 1
         setPedido((prev: any) => ({ ...prev, ...payload.new }))
+        setErroConsulta(false)
+        setLoading(false)
         setUltimaAtt(new Date())
       })
       .subscribe()
@@ -51,21 +59,46 @@ export default function Rastreio() {
     const interval = setInterval(loadPedido, 30000)
 
     return () => {
+      ultimaConsulta.current += 1
       supabase.removeChannel(channel)
       clearInterval(interval)
     }
   }, [token])
 
-  async function loadPedido() {
-    const { data } = await supabase
+  async function buscarPedidoPorToken(token: string) {
+    const rastreio = await supabase
       .from('pedidos_rastreio')
-      .select('*')
+      .select('status,cliente_nome,total,itens_resumo,origem,motoboy_nome,motivo_cancelamento')
       .eq('token', token)
-      .single()
+      .maybeSingle()
+    if (rastreio.error) throw rastreio.error
+    if (rastreio.data) return rastreio.data
 
-    setPedido(data)
-    setLoading(false)
-    if (data) setUltimaAtt(new Date())
+    const online = await supabase
+      .from('pedidos_online')
+      .select('status,cliente_nome,total,itens')
+      .eq('token_rastreio', token)
+      .maybeSingle()
+    if (online.error) throw online.error
+    if (!online.data) return null
+
+    const { status, cliente_nome, total, itens } = online.data
+    return { status, cliente_nome, total, origem: 'online', itens_resumo: Array.isArray(itens) ? itens : [] }
+  }
+
+  async function loadPedido() {
+    const consulta = ++ultimaConsulta.current
+    try {
+      const data = token ? await buscarPedidoPorToken(token) : null
+      if (consulta !== ultimaConsulta.current) return
+      setPedido(data)
+      setErroConsulta(false)
+      if (data) setUltimaAtt(new Date())
+    } catch {
+      if (consulta === ultimaConsulta.current) setErroConsulta(true)
+    } finally {
+      if (consulta === ultimaConsulta.current) setLoading(false)
+    }
   }
 
   if (loading) return (
@@ -82,8 +115,12 @@ export default function Rastreio() {
     <div className="min-h-screen flex items-center justify-center p-4" style={{ background: '#0a0a0a' }}>
       <div className="text-center max-w-sm">
         <div className="text-5xl mb-4">🔍</div>
-        <h1 className="text-xl font-bold mb-2">Pedido não encontrado</h1>
-        <p className="text-gray-400 text-sm">Token inválido ou pedido expirado.</p>
+        <h1 className="text-xl font-bold mb-2">
+          {erroConsulta ? 'Não foi possível consultar o pedido' : 'Pedido não encontrado'}
+        </h1>
+        {erroConsulta
+          ? <button type="button" onClick={loadPedido} className="text-amber-400 text-sm">Tentar novamente</button>
+          : <p className="text-gray-400 text-sm">Token inválido ou pedido expirado.</p>}
         <p className="font-mono text-xs mt-3 px-3 py-1.5 rounded-lg inline-block" style={{ background: '#1a1a1a', color: '#F5A623' }}>
           {token}
         </p>

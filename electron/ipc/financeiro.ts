@@ -41,16 +41,26 @@ export function registerFinanceiroHandlers() {
   ipcMain.handle('financeiro:get-fluxo', (_, periodo: any) => {
     const db = getDb()
     const entradas = db.prepare(`
-      SELECT data_local(cm.created_at) as data, SUM(cm.valor) as total
-      FROM caixa_movimentacoes cm
-      LEFT JOIN pedidos p ON p.id = cm.referencia_pedido_id
-      WHERE cm.tipo = 'entrada' AND data_local(cm.created_at) BETWEEN date(?) AND date(?)
-        AND (p.status IS NULL OR p.status != 'cancelado' OR EXISTS (
+      WITH recebimentos AS (
+        SELECT data_local(cm.created_at) as data, cm.valor
+        FROM caixa_movimentacoes cm
+        LEFT JOIN pedidos p ON p.id = cm.referencia_pedido_id
+        WHERE cm.tipo = 'entrada' AND (p.status IS NULL OR p.status != 'cancelado' OR EXISTS (
           SELECT 1 FROM caixa_movimentacoes estorno
           WHERE estorno.referencia_pedido_id = p.id AND estorno.tipo = 'saida'
         ))
-      GROUP BY data
-      ORDER BY data
+        UNION ALL
+        SELECT date(data_pagamento), COALESCE(valor_pago, valor)
+        FROM financeiro_contas
+        WHERE tipo = 'receber' AND pago = 1
+          AND NOT COALESCE(categoria = 'Fiado' AND descricao LIKE 'Fechamento fiado #% - %' AND observacoes LIKE 'Ciclo %', 0)
+        UNION ALL
+        SELECT data_local(created_at), valor
+        FROM fiado_movimentacoes WHERE tipo = 'credito' AND referencia_pedido_id IS NULL
+      )
+      SELECT data, ROUND(SUM(valor), 2) as total FROM recebimentos
+      WHERE data BETWEEN date(?) AND date(?)
+      GROUP BY data ORDER BY data
     `).all(periodo.inicio, periodo.fim)
 
     const saidas = db.prepare(`
